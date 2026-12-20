@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slm"
+version = "0.1.0"
+description = "Train a small decoder-only LM from scratch on Kaggle T4 GPUs (resumable, reproducible)."
+readme = "README.md"
+requires-python = ">=3.10"
+# torch is intentionally NOT pinned: Kaggle ships its own CUDA build.
+dependencies = [
+    "numpy>=1.24",
+    "tokenizers>=0.19",
+    "transformers>=4.56",   # first line with Qwen3ForCausalLM (verified against 5.x locally)
+    "datasets>=2.19",
+    "huggingface_hub>=0.23",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+eval = ["lm-eval>=0.4.5"]
+demo = ["gradio>=4.0"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+slm = "slm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["slm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
