@@ -1,0 +1,31 @@
+# Design notes
+
+## Model (`slm/model.py`)
+Qwen3-style: pre-RMSNorm, RoPE (rotate-half), GQA, QK-norm in fp32, SwiGLU or ReLU², no biases, tied embeddings.
+Parameter names mirror `Qwen3ForCausalLM` with a `model.` prefix added at export. Verified by `tests/test_hf_equivalence.py` (fp32, max abs logit diff < 1e-3). ReLU² cannot export (Qwen3 has no such MLP).
+
+## Sizes (`slm/config.py`)
+85m / 125m / 160m presets, closed-form parameter count checked against the instantiated model.
+
+## Training (`slm/train.py`, `slm/optim.py`)
+- fp16 autocast + GradScaler on CUDA; fp32 on CPU; no bf16 anywhere.
+- Batches are a pure function of `(seed, global_index)`, so resume needs no loader state.
+- Checkpoints hold model, optimizer, scaler, step, data offset, tokens, RNG, loss EMA. Keep last 2.
+- Non-finite gradients skip the step. Loss > 3× EMA rolls back to the in-memory snapshot and advances the data offset.
+- WSD schedule. Decay starts at `(1 - decay_frac) * total_steps`; `total_steps` must be set at the start of a run because the decay point is computed from it.
+- Muon: Newton-Schulz in fp32, applied only to 2-D block matrices. Embeddings and norms use AdamW.
+
+## Known gaps (not implemented or not verified)
+- **SFT training loop**: not implemented. `slm sft` exits with an error. Data converters, loss masking and metrics are implemented and tested.
+- **Muon vs AdamW A/B and LR sweep**: not run. The optimizer exists and is tested for shape/step behaviour only.
+- **torch.compile fallback**: code path exists but is untested on this machine.
+- **DDP**: code path exists, never run. Only single-process is tested.
+- **Benchmarks**: `slm benchmark` wraps lm-evaluation-harness, which is not installed here. Not run.
+- **13-gram decontamination**: the function is tested. The eval test-set loader and the run against the real mix are not implemented.
+- **Hub upload of checkpoints/shards during training**: not implemented. Only `publish` (private-only, `--yes` required) exists.
+- **Gradio demo, GGUF speed tests**: not written.
+- **Tokenizer sample docs**: tokenizer training consumes documents from the same streams, so those documents are not in the shards.
+- **Resume during `prepare`**: restarts from the last closed shard. A straddling document can be duplicated.
+
+## Hardware caveat
+The only GPU available during development was an NVIDIA GeForce RTX 3050 Laptop GPU with 4 GB (sm_86). Any throughput from it is not a T4 number. The T4 (sm_75) has no bf16 and this code never requests it, but no T4 run has been done.
