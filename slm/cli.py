@@ -1,0 +1,314 @@
+"""Command line: `python -m slm.cli <command>`.
+
+Commands
+  smoke            tokenizer -> prepare -> train -> checkpoint -> resume -> eval -> export -> generate
+  plan             measure the three candidate sizes and print the plan (before any training)
+  prepare          stream the pretraining mix (CPU) and write shards + manifest
+  train            resumable pretraining; auto-resumes from the newest checkpoint
+  sft              decision-agent fine-tune on the function-calling mix
+  export           write a Hugging Face folder and verify it loads and generates
+  benchmark        lm-evaluation-harness on an exported folder (+ baselines) and report
+  publish          push the export to a PRIVATE Hub repo (never public without your approval)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from dataclasses import asdict
+
+from .config import ModelConfig, PRESETS, TrainConfig, count_params
+
+
+def _json(obj) -> str:
+    return json.dumps(obj, indent=2, default=str)
+
+
+# --------------------------------------------------------------------------- #
+def cmd_smoke(args) -> int:
+    """End-to-end check on a tiny config. Offline-safe: uses HF if reachable, else
+    real local text (the stdlib). Prints a JSON report of every stage."""
+    import numpy as np
+    import torch
+    from . import data as D
+    from . import prepare as P
+    from . import tokenizer as T
+    from .export import export_folder, verify_export
+    from .train import Trainer
+
+    root = args.out
+    os.makedirs(root, exist_ok=True)
+    report = {"stages": {}}
+    mcfg = PRESETS["tiny"]
+    tcfg = TrainConfig(seq_len=mcfg.block_size, micro_batch=4, grad_accum=1,
+                       peak_lr=3e-3, warmup_steps=5, total_steps=30, eval_every=10,
+                       eval_batches=2, ckpt_every_min=1e9, out_dir=os.path.join(root, "run"))
+    data_dir, tok_dir = os.path.join(root, "data"), os.path.join(root, "tokenizer")
+
+    t0 = time.time()
+    sources = _smoke_sources(args.local_text)
+    report["sources"] = [{"name": s.name, "from": s.chosen["hf_id"]} for s in sources]
+    # Tokenizer: vocab is capped to the tiny model's size.
+    if not os.path.exists(os.path.join(tok_dir, "tokenizer.json")):
+        T.train_bpe(_corpus_iter(sources), tok_dir, vocab_size=mcfg.vocab_size)
+    report["stages"]["tokenizer"] = {"dir": tok_dir, "seconds": round(time.time() - t0, 2)}
+
+    t0 = time.time()
+    for s in sources:
+        s.tokens = 0
+    prep = P.prepare(data_dir, sources, tok_dir, train_tokens=args.train_tokens,
+                     val_tokens_per_source=args.val_tokens, shard_tokens=args.shard_tokens)
+    n_ok = D.validate_manifest(data_dir)
+    report["stages"]["prepare"] = {**prep, "shards_verified": n_ok,
+                                   "seconds": round(time.time() - t0, 2)}
+
+    train_store = D.TokenStore(D.shards_for(data_dir, "train"))
+    val_stores = {os.path.basename(p)[4:-4]: D.TokenStore([p]) for p in D.shards_for(data_dir, "val")}
+    device = torch.device("cuda" if torch.cuda.is_available() and os.environ.get("SLM_FORCE_CPU") != "1" else "cpu")
+
+    # Train 20 steps, stop (simulated session end), then resume to 30.
+    t0 = time.time()
+    tr = Trainer(mcfg, tcfg, tcfg.out_dir, device=device)
+    tr.build()
+    first = tr.run(train_store, val_stores, max_steps=20, log_every=5)
+    report["stages"]["train_first_session"] = {"step": first["step"], "val": first["val"],
+                                               "checkpoint": os.path.basename(first["checkpoint"])}
+    tr2 = Trainer(mcfg, tcfg, tcfg.out_dir, device=device)
+    tr2.build()
+    resumed = tr2.resume_if_any()
+    final = tr2.run(train_store, val_stores, max_steps=30, log_every=5)
+    report["stages"]["train_resume"] = {"resumed": resumed, "step": final["step"],
+                                        "val": final["val"], "skipped_steps": final["skipped_steps"],
+                                        "seconds": round(time.time() - t0, 2)}
+    if not resumed or final["step"] != 30:
+        raise SystemExit("smoke: resume did not continue from the checkpoint")
+
+    # Export and verify with AutoModelForCausalLM.
+    tok_bos = T.load(tok_dir).convert_tokens_to_ids("<|bos|>")
+    tok_eos = T.load(tok_dir).convert_tokens_to_ids("<|eos|>")
+    t0 = time.time()
+    export_dir = os.path.join(root, "export")
+    export_folder(tr2.raw, tok_dir, export_dir, bos_id=tok_bos, eos_id=tok_eos)
+    gen = verify_export(export_dir, prompt="def add(a, b):", max_new_tokens=8)
+    report["stages"]["export"] = {"dir": export_dir, "loaded": gen["loaded"],
+                                  "generated_text": gen["generated"][:120],
+                                  "seconds": round(time.time() - t0, 2)}
+    report["ok"] = True
+    print(_json(report))
+    with open(os.path.join(root, "smoke_report.json"), "w", encoding="utf-8") as f:
+        f.write(_json(report))
+    return 0
+
+
+def _smoke_sources(local_text: str):
+    """HF fineweb-edu sample if reachable, else real local text. Never synthetic."""
+    from . import prepare as P
+    if os.environ.get("SLM_OFFLINE") == "1":
+        return [P._local_source(local_text)]
+    try:
+        src = P.resolve_sources(P.PRETRAIN_SOURCES[:1])[0]
+        if src.chosen is not None:
+            return [src]
+    except Exception as e:  # offline
+        print(f"[smoke] HF unavailable ({str(e)[:100]}); using local text", file=sys.stderr)
+    return [P._local_source(local_text)]
+
+
+def _corpus_iter(sources):
+    for s in sources:
+        for _ in range(200):
+            yield next(s._iter)
+
+
+# --------------------------------------------------------------------------- #
+def cmd_plan(args) -> int:
+    from .planner import choose_plan, format_table, run_measurements
+    names = args.models or ["85m", "125m", "160m"]
+    cands = run_measurements(names, seconds=args.seconds, micro_batch=args.micro_batch,
+                             seq_len=args.seq_len, gpus=args.gpus)
+    print(format_table(cands, args.gpu_hours))
+    plan = choose_plan(cands, gpu_hours=args.gpu_hours, model_override=args.model,
+                       tokens_override=args.tokens)
+    print("\nPLAN:", _json(asdict(plan)))
+    os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write(_json({"candidates": [asdict(c) for c in cands], "plan": asdict(plan)}))
+    return 0
+
+
+def cmd_prepare(args) -> int:
+    from . import prepare as P
+    sources = P.resolve_sources(P.PRETRAIN_SOURCES)
+    print(_json({"sources": [{"name": s.name, "weight": round(s.weight, 3),
+                              "hf_id": s.chosen["hf_id"]} for s in sources]}))
+    out = P.prepare(args.data_dir, sources, args.tokenizer, train_tokens=args.train_tokens,
+                    val_tokens_per_source=args.val_tokens, shard_tokens=args.shard_tokens,
+                    tokenizer_chars=args.tokenizer_chars)
+    print(_json(out))
+    return 0
+
+
+def cmd_train(args) -> int:
+    from .train import train_entry
+    mcfg = PRESETS[args.model] if args.model in PRESETS else ModelConfig()
+    tcfg = TrainConfig(seq_len=mcfg.block_size, micro_batch=args.micro_batch,
+                       grad_accum=args.grad_accum, total_steps=args.total_steps,
+                       optimizer=args.optimizer, out_dir=args.out, data_dir=args.data_dir)
+    if args.smoke:
+        raise SystemExit("use `python -m slm.cli smoke` for the smoke run")
+    res = train_entry(mcfg, tcfg, args.data_dir, args.data_dir,
+                      time_budget_hours=args.time_budget_hours, max_steps=args.max_steps)
+    print(_json(res))
+    return 0
+
+
+def cmd_export(args) -> int:
+    import torch
+    from transformers import PreTrainedTokenizerFast  # noqa: F401
+    from . import tokenizer as T
+    from .export import export_folder, verify_export
+    from .model import SLM
+    path = args.checkpoint
+    if os.path.isdir(path):  # newest ckpt_*.pt in the directory
+        import glob
+        files = sorted(glob.glob(os.path.join(path, "ckpt_*.pt")))
+        if not files:
+            raise SystemExit(f"no checkpoints in {path}")
+        path = files[-1]
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    mcfg = ModelConfig.from_dict(ck["mcfg"])
+    model = SLM(mcfg)
+    model.load_state_dict(ck["model"])
+    tok = T.load(args.tokenizer)
+    out = export_folder(model, args.tokenizer, args.out,
+                        bos_id=tok.convert_tokens_to_ids("<|bos|>"),
+                        eos_id=tok.convert_tokens_to_ids("<|eos|>"))
+    print(_json(verify_export(out)))
+    return 0
+
+
+def cmd_sft(args) -> int:
+    # NOT IMPLEMENTED YET: the SFT data converters, loss masking and metrics exist
+    # (slm/sft.py, tests/test_sft.py), but the GPU training loop does not.
+    print("sft training loop is not implemented yet; only data/masking/metrics are tested.",
+          file=sys.stderr)
+    return 1
+
+
+def cmd_benchmark(args) -> int:
+    import shutil
+    import subprocess
+    if shutil.which("lm_eval") is None:
+        print("lm-evaluation-harness is not installed. Install with: pip install 'slm[eval]'")
+        return 2
+    tasks = "hellaswag,arc_easy,arc_challenge,piqa,winogrande,lambada_openai,openbookqa"
+    rows = {}
+    for name in [args.model_dir] + args.baselines:
+        out = os.path.join(args.out, name.replace("/", "__"))
+        cmd = ["lm_eval", "--model", "hf", "--model_args",
+               f"pretrained={name},dtype=float16", "--tasks", tasks,
+               "--batch_size", "8", "--output_path", out]
+        subprocess.run(cmd, check=True)
+        rows[name] = out
+    print(_json(rows))
+    return 0
+
+
+def cmd_publish(args) -> int:
+    """Upload to a PRIVATE repo. Refuses unless the repo is confirmed private."""
+    from huggingface_hub import HfApi
+    api = HfApi()
+    api.create_repo(args.repo, private=True, exist_ok=True)
+    info = api.repo_info(args.repo)
+    if not info.private:
+        raise SystemExit(f"{args.repo} is PUBLIC; refusing to upload. Make it private first.")
+    if not args.yes:
+        print(f"Will upload {args.folder} to PRIVATE repo {args.repo}. Re-run with --yes to confirm.")
+        return 3
+    api.upload_folder(repo_id=args.repo, folder_path=args.folder, repo_type="model")
+    print(f"uploaded to private repo {args.repo}. Making it public is a separate manual step.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="slm")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("smoke", help="end-to-end check on a tiny config")
+    s.add_argument("--out", default=os.path.join("runs", "smoke"))
+    s.add_argument("--local-text", default=os.path.dirname(os.__file__),
+                   help="real local text used when HF is unreachable")
+    s.add_argument("--train-tokens", type=int, default=200_000)
+    s.add_argument("--val-tokens", type=int, default=20_000)
+    s.add_argument("--shard-tokens", type=int, default=100_000)
+    s.set_defaults(fn=cmd_smoke)
+
+    s = sub.add_parser("plan", help="measure candidates and print the plan")
+    s.add_argument("--models", nargs="*")
+    s.add_argument("--seconds", type=float, default=60.0)
+    s.add_argument("--micro-batch", type=int, default=8)
+    s.add_argument("--seq-len", type=int, default=1024)
+    s.add_argument("--gpus", type=int, default=2)
+    s.add_argument("--gpu-hours", type=float, default=20.0)
+    s.add_argument("--model")
+    s.add_argument("--tokens", type=int)
+    s.add_argument("--out", default=os.path.join("runs", "plan.json"))
+    s.set_defaults(fn=cmd_plan)
+
+    s = sub.add_parser("prepare", help="stream the mix and write shards (CPU)")
+    s.add_argument("--data-dir", default="data")
+    s.add_argument("--tokenizer", default=os.path.join("data", "tokenizer"))
+    s.add_argument("--tokenizer-chars", type=int, default=1_000_000_000)
+    s.add_argument("--train-tokens", type=int, default=2_000_000_000)
+    s.add_argument("--val-tokens", type=int, default=2_000_000)
+    s.add_argument("--shard-tokens", type=int, default=100_000_000)
+    s.set_defaults(fn=cmd_prepare)
+
+    s = sub.add_parser("train", help="resumable pretraining")
+    s.add_argument("--model", default="125m")
+    s.add_argument("--data-dir", default="data")
+    s.add_argument("--out", default="runs/main")
+    s.add_argument("--micro-batch", type=int, default=8)
+    s.add_argument("--grad-accum", type=int, default=8)
+    s.add_argument("--total-steps", type=int, default=20000)
+    s.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
+    s.add_argument("--time-budget-hours", type=float, default=11.25)
+    s.add_argument("--max-steps", type=int)
+    s.add_argument("--smoke", action="store_true")
+    s.set_defaults(fn=cmd_train)
+
+    s = sub.add_parser("export", help="export a checkpoint to a HF folder and verify it")
+    s.add_argument("--checkpoint", required=True)
+    s.add_argument("--tokenizer", required=True)
+    s.add_argument("--out", default=os.path.join("runs", "export"))
+    s.set_defaults(fn=cmd_export)
+
+    s = sub.add_parser("sft", help="decision-agent SFT")
+    s.set_defaults(fn=cmd_sft)
+
+    s = sub.add_parser("benchmark", help="lm-eval on the export and baselines")
+    s.add_argument("--model-dir", default=os.path.join("runs", "export"))
+    s.add_argument("--baselines", nargs="*", default=["openai-community/gpt2",
+                                                     "EleutherAI/pythia-160m",
+                                                     "HuggingFaceTB/SmolLM-135M"])
+    s.add_argument("--out", default=os.path.join("runs", "bench"))
+    s.set_defaults(fn=cmd_benchmark)
+
+    s = sub.add_parser("publish", help="push to a PRIVATE Hub repo")
+    s.add_argument("--repo", required=True)
+    s.add_argument("--folder", required=True)
+    s.add_argument("--yes", action="store_true", help="confirm the upload (you approve it)")
+    s.set_defaults(fn=cmd_publish)
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
