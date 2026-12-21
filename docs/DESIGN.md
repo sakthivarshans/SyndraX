@@ -11,7 +11,7 @@ Parameter names mirror `Qwen3ForCausalLM` with a `model.` prefix added at export
 - fp16 autocast + GradScaler on CUDA; fp32 on CPU; no bf16 anywhere.
 - Batches are a pure function of `(seed, global_index)`, so resume needs no loader state.
 - Checkpoints hold model, optimizer, scaler, step, data offset, tokens, RNG, loss EMA. Keep last 2.
-- Non-finite gradients skip the step. Loss > 3× EMA rolls back to the in-memory snapshot and advances the data offset.
+- Non-finite gradients skip the step. Loss > 3× EMA rolls back to a snapshot in host RAM (never on the GPU, where it cost ~1 GiB and caused an out-of-memory crash) and advances the data offset.
 - WSD schedule. Decay starts at `(1 - decay_frac) * total_steps`; `total_steps` must be set at the start of a run because the decay point is computed from it.
 - Muon: Newton-Schulz in fp32, applied only to 2-D block matrices. Embeddings and norms use AdamW.
 
@@ -20,7 +20,7 @@ Parameter names mirror `Qwen3ForCausalLM` with a `model.` prefix added at export
 - **SFT training loop**: not implemented. `slm sft` exits with an error. Data converters, loss masking and metrics are implemented and tested.
 - **Muon vs AdamW A/B and LR sweep**: not run. The optimizer is tested for shape and step behaviour only.
 - **torch.compile fallback**: code path exists but is untested on this machine.
-- **DDP**: code path exists and is wired into `train_entry`, but only single-process has been run.
+- **Crash restart**: `torchrun --max-restarts=3` is tested with two CPU processes (`tests/test_ddp.py`: crash, restart, resume, weights identical to a clean run). It has not been exercised on 2x T4.
 - **Benchmarks**: `slm benchmark` wraps lm-evaluation-harness. Not run.
 - **13-gram decontamination**: the function is tested. The eval test-set loader and the run against the real mix are not implemented.
 - **Tokenizer sample documents**: tokenizer training consumes documents from the same streams, so those documents are not in the shards.
