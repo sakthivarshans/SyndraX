@@ -1,4 +1,11 @@
-"""Generate the thin Kaggle launcher notebooks. Logic lives in the `slm` package."""
+"""Generate the Kaggle launcher notebooks. Logic lives in the `slm` package.
+
+Run order (each is its own Kaggle notebook):
+  1. 01_smoke_cpu          CPU, 2 min: proves the pipeline works end to end.
+  2. 02_prepare_data       CPU, repeat until the token target is reached (each run adds data).
+  3. 03_pretrain_gpu       GPU T4 x2, 11.25 h per commit; re-run to resume from the Hub checkpoint.
+  4. 04_export_eval        export the newest checkpoint and run the benchmark.
+"""
 import json
 import os
 
@@ -6,65 +13,84 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "..", "notebooks")
 
 SETUP = '''import os, subprocess, sys
-# The repo URL and tokens come from Kaggle Secrets (or env), never from this file.
-from kaggle_secrets import UserSecretsClient  # available on Kaggle only
+# Secrets come from Kaggle Secrets; nothing is written into this file.
+from kaggle_secrets import UserSecretsClient
 sec = UserSecretsClient()
 os.environ["HF_TOKEN"] = sec.get_secret("HF_TOKEN")
-REPO_URL = sec.get_secret("SLM_REPO_URL")
-os.environ["SLM_REPO_URL"] = REPO_URL
+os.environ["SLM_REPO_URL"] = sec.get_secret("SLM_REPO_URL")
 if not os.path.isdir("/kaggle/working/slm"):
-    subprocess.run(["git", "clone", REPO_URL, "/kaggle/working/slm"], check=True)
+    subprocess.run(["git", "clone", "--depth", "1", os.environ["SLM_REPO_URL"], "/kaggle/working/slm"], check=True)
 os.chdir("/kaggle/working/slm")
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", "."], check=True)
 '''
 
+# Edit these two names once. They must be PRIVATE repos on your Hugging Face account.
+REPOS = '''# EDIT ME: your private Hugging Face repos (created automatically if missing).
+DATA_REPO = "YOUR_HF_USERNAME/slm-data-private"   # dataset repo: shards + tokenizer
+CKPT_REPO = "YOUR_HF_USERNAME/slm-ckpt-private"   # model repo: checkpoints
+'''
+
+HW = '''# Hardware check: the log will show whether a GPU is actually visible to PyTorch.
+import torch, subprocess
+print("torch", torch.__version__, "| cuda available:", torch.cuda.is_available())
+if torch.cuda.is_available():
+    print(torch.cuda.get_device_name(0), "x", torch.cuda.device_count())
+'''
+
 NOTEBOOKS = {
-    "01_smoke_and_tokenize.ipynb": [
-        "# 01 - Smoke test (always first), then CPU tokenisation of the pretraining mix",
+    "01_smoke_cpu.ipynb": [
+        "# 01 - Smoke test (CPU). Accelerator: None. Takes a few minutes.",
         SETUP,
-        "# End-to-end check on a tiny config: tokenizer, shards, train, resume, export, generate.\n"
+        HW,
+        "# Tiny model, real text, end to end: tokenizer, shards, train, checkpoint, resume, export, generate.\n"
         "!python -m slm.cli smoke --out /kaggle/working/runs/smoke\n",
-        "# Plan first: measures the candidates on this GPU and prints the plan before training.\n"
-        "!python -m slm.cli plan --seconds 60 --gpus 2 --gpu-hours 20 --out /kaggle/working/runs/plan.json\n",
-        "# Tokenise on CPU (no GPU quota). Re-running resumes from the manifest.\n"
-        "!python -m slm.cli prepare --data-dir /kaggle/working/data --tokenizer /kaggle/working/data/tokenizer\n",
     ],
-    "02_pretrain.ipynb": [
-        "# 02 - Resumable pretraining. Re-run this notebook to continue from the last checkpoint.",
+    "02_prepare_data.ipynb": [
+        "# 02 - Prepare data (CPU). Accelerator: None. Re-run to add more tokens.\n"
+        "# Each run pulls what exists from the private Hub repo, adds shards, and pushes them back.",
         SETUP,
-        "# Two GPUs via torchrun (DDP). Stops itself before the 12 h Kaggle cap.\n"
+        REPOS,
+        "# Target = TOTAL training tokens wanted across all runs. Start small, raise it later.\n"
+        "!python -m slm.cli prepare --data-dir /kaggle/working/data --hub-repo {DATA_REPO} "
+        "--tokenizer-chars 50000000 --train-tokens 100000000 --shard-tokens 50000000\n",
+    ],
+    "03_pretrain_gpu.ipynb": [
+        "# 03 - Pretraining (GPU T4 x2). Accelerator: GPU T4 x2. Re-run the same notebook to resume.\n"
+        "# Stops itself at 11.25 h, saving a checkpoint to the Hub first.",
+        SETUP,
+        REPOS,
+        HW,
         "!torchrun --standalone --nproc_per_node=2 -m slm.cli train --model 125m "
-        "--data-dir /kaggle/working/data --out /kaggle/working/runs/main --time-budget-hours 11.25\n",
+        "--data-dir /kaggle/working/data --out /kaggle/working/runs/main "
+        "--data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} --time-budget-hours 11.25\n",
     ],
-    "03_sft.ipynb": [
-        "# 03 - Decision-agent SFT (about 1.5 h on GPU)",
+    "04_export_eval.ipynb": [
+        "# 04 - Export the newest checkpoint and run the benchmark. Accelerator: None is enough.",
         SETUP,
-        "# Not implemented yet: this will exit with an error (see docs/DESIGN.md).\n!python -m slm.cli sft\n",
-    ],
-    "04_export_benchmark.ipynb": [
-        "# 04 - Export, benchmark (same harness for baselines), then a PRIVATE publish",
-        SETUP,
+        REPOS,
         "!python -m slm.cli export --checkpoint /kaggle/working/runs/main/ckpt "
-        "--tokenizer /kaggle/working/data/tokenizer --out /kaggle/working/runs/export\n",
+        "--tokenizer /kaggle/working/data/tokenizer --data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} "
+        "--out /kaggle/working/runs/export\n",
+        "# The benchmark needs lm-evaluation-harness, which is not installed by default.\n"
+        "!pip install -q lm-eval\n"
         "!python -m slm.cli benchmark --model-dir /kaggle/working/runs/export --out /kaggle/working/runs/bench\n",
-        "# Publishing needs your explicit --yes. It is private only; going public is a separate step.\n"
-        "# !python -m slm.cli publish --repo YOUR_USER/slm-125m-private --folder /kaggle/working/runs/export --yes\n",
     ],
 }
 
 
 def cell(src, kind="code"):
-    lines = src.splitlines(keepends=True)
-    base = {"cell_type": kind, "metadata": {}, "source": lines}
-    if kind == "code":
-        base.update({"execution_count": None, "outputs": []})
-    return base
+    return {"cell_type": kind, "metadata": {}, "source": src.splitlines(keepends=True),
+            **({"execution_count": None, "outputs": []} if kind == "code" else {})}
 
 
 def main():
     os.makedirs(OUT, exist_ok=True)
     for name, cells in NOTEBOOKS.items():
-        nb = {"cells": [cell(c, "markdown" if i == 0 else "code") for i, c in enumerate(cells)],
+        rendered = []
+        for i, c in enumerate(cells):
+            c = c.replace("{DATA_REPO}", "$DATA_REPO").replace("{CKPT_REPO}", "$CKPT_REPO")
+            rendered.append(cell(c, "markdown" if i == 0 else "code"))
+        nb = {"cells": rendered,
               "metadata": {"kernelspec": {"name": "python3", "display_name": "Python 3", "language": "python"}},
               "nbformat": 4, "nbformat_minor": 5}
         with open(os.path.join(OUT, name), "w", encoding="utf-8") as f:
