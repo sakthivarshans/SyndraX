@@ -61,3 +61,40 @@ def test_latest_checkpoint_picks_highest_step(monkeypatch):
 def test_no_checkpoint_returns_none(monkeypatch):
     monkeypatch.setattr(hub, "_api", lambda: FakeApi(files=[]))
     assert hub.latest_checkpoint_on_hub("me/x") is None
+
+
+def test_tokenizer_is_pushed_when_missing(monkeypatch, tmp_path):
+    """Regression: a tokenizer missing from the Hub would be retrained on the next run."""
+    from slm import prepare as P
+    tok_dir = tmp_path / "data" / "tokenizer"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "tokenizer.json").write_text("{}")
+    fake = FakeApi(files=[])
+    monkeypatch.setattr(hub, "_api", lambda: fake)
+    P.push_tokenizer(str(tok_dir), str(tmp_path / "data"), "me/x", log=lambda *a: None)
+    assert fake.uploaded == ["tokenizer/tokenizer.json"]
+
+
+def test_tokenizer_not_pushed_twice(monkeypatch, tmp_path):
+    from slm import prepare as P
+    tok_dir = tmp_path / "data" / "tokenizer"
+    tok_dir.mkdir(parents=True)
+    (tok_dir / "tokenizer.json").write_text("{}")
+    fake = FakeApi(files=["tokenizer/tokenizer.json"])
+    monkeypatch.setattr(hub, "_api", lambda: fake)
+    P.push_tokenizer(str(tok_dir), str(tmp_path / "data"), "me/x", log=lambda *a: None)
+    assert fake.uploaded == []
+
+
+def test_refuses_to_retrain_tokenizer_when_shards_exist(tmp_path):
+    from slm import prepare as P
+    from slm import data as D
+    import json
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "manifest.json").write_text(json.dumps(
+        {"shards": [{"split": "train", "path": "train/x.bin", "n_tokens": 1, "sha256": "0"}]}))
+    import pytest as _pt
+    with _pt.raises(RuntimeError, match="Refusing to train a new one"):
+        P.prepare(str(data), [], str(data / "tokenizer"), 1, 1, 1, tokenizer_chars=10,
+                  log=lambda *a: None)
