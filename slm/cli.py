@@ -152,6 +152,12 @@ def cmd_prepare(args) -> int:
 
 
 def cmd_train(args) -> int:
+    # Must be set before CUDA is initialised: lets the allocator reuse fragmented memory.
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    # Upload/download bars bury step lines and tracebacks in Kaggle logs.
+    from huggingface_hub.utils import disable_progress_bars
+    disable_progress_bars()
     from .train import train_entry
     mcfg = PRESETS[args.model] if args.model in PRESETS else ModelConfig()
     tcfg = TrainConfig(seq_len=mcfg.block_size, micro_batch=args.micro_batch,
@@ -162,7 +168,8 @@ def cmd_train(args) -> int:
     res = train_entry(mcfg, tcfg, args.data_dir, args.data_dir,
                       time_budget_hours=args.time_budget_hours, max_steps=args.max_steps,
                       data_repo=args.data_repo, ckpt_repo=args.ckpt_repo)
-    print(_json(res))
+    if int(os.environ.get("RANK", "0")) == 0:
+        print(_json(res))
     return 0
 
 
