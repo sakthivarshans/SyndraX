@@ -16,16 +16,17 @@ Parameter names mirror `Qwen3ForCausalLM` with a `model.` prefix added at export
 - Muon: Newton-Schulz in fp32, applied only to 2-D block matrices. Embeddings and norms use AdamW.
 
 ## Known gaps (not implemented or not verified)
+- **Hub storage for data and checkpoints**: implemented in `slm/hub.py`, `prepare` and `train`. Tested only with a fake API. Not run against the real Hub.
 - **SFT training loop**: not implemented. `slm sft` exits with an error. Data converters, loss masking and metrics are implemented and tested.
-- **Muon vs AdamW A/B and LR sweep**: not run. The optimizer exists and is tested for shape/step behaviour only.
+- **Muon vs AdamW A/B and LR sweep**: not run. The optimizer is tested for shape and step behaviour only.
 - **torch.compile fallback**: code path exists but is untested on this machine.
-- **DDP**: code path exists, never run. Only single-process is tested.
-- **Benchmarks**: `slm benchmark` wraps lm-evaluation-harness, which is not installed here. Not run.
+- **DDP**: code path exists and is wired into `train_entry`, but only single-process has been run.
+- **Benchmarks**: `slm benchmark` wraps lm-evaluation-harness. Not run.
 - **13-gram decontamination**: the function is tested. The eval test-set loader and the run against the real mix are not implemented.
-- **Hub upload of checkpoints/shards during training**: not implemented. Only `publish` (private-only, `--yes` required) exists.
-- **Gradio demo, GGUF speed tests**: not written.
-- **Tokenizer sample docs**: tokenizer training consumes documents from the same streams, so those documents are not in the shards.
+- **Tokenizer sample documents**: tokenizer training consumes documents from the same streams, so those documents are not in the shards.
 - **Resume during `prepare`**: restarts from the last closed shard. A straddling document can be duplicated.
+- **Throughput**: nothing has been measured on a T4. The token budget for 125M at 20 tokens/param (about 2.5B tokens) probably exceeds the Kaggle weekly quota. The planner has to pick a size and budget once it is measured on GPU.
+- **Gradio demo, GGUF speed tests**: not written.
 
 ## Hardware caveat
 The only GPU available during development was an NVIDIA GeForce RTX 3050 Laptop GPU with 4 GB (sm_86). Any throughput from it is not a T4 number. The T4 (sm_75) has no bf16 and this code never requests it, but no T4 run has been done.
