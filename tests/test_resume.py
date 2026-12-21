@@ -120,3 +120,62 @@ def test_time_budget_stops_and_writes_checkpoint(corpus_dir, tmp_path):
     res = tr.run(train, val, time_budget_s=0.0, log_every=1000)
     assert res["stop_reason"] == "time_budget"
     assert os.path.exists(res["checkpoint"])
+
+
+def _tensors(o):
+    if torch.is_tensor(o):
+        yield o
+    elif isinstance(o, dict):
+        for v in o.values():
+            yield from _tensors(v)
+    elif isinstance(o, (list, tuple)):
+        for v in o:
+            yield from _tensors(v)
+
+
+def test_snapshot_is_an_independent_cpu_copy_and_rolls_back(corpus_dir, tmp_path):
+    """Regression: a snapshot on the GPU caused an out-of-memory crash on a T4."""
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    out = str(tmp_path / "S")
+    tr = Trainer(_mcfg(), _tcfg(out), out, device=dev)
+    tr.build()
+    train, _ = _stores(corpus_dir)
+    tr.train_step(train)
+    tr._snapshot_state()
+    before = _params(tr)
+    assert all(t.device.type == "cpu" for t in _tensors(tr._snapshot))
+    tr.train_step(train)
+    assert any(not torch.equal(before[k], v) for k, v in _params(tr).items())
+    tr._rollback()
+    assert all(torch.equal(before[k], v) for k, v in _params(tr).items())
+    assert tr.train_step(train)["skipped"] is False
+
+
+def test_failed_upload_does_not_stop_training(corpus_dir, tmp_path, monkeypatch):
+    from slm import hub, train as TR
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise OSError("network down")
+    monkeypatch.setattr(hub, "upload_file", boom)
+    monkeypatch.setattr(TR.time, "sleep", lambda s: None)
+    out = str(tmp_path / "U")
+    tr = Trainer(_mcfg(), _tcfg(out), out, device=torch.device("cpu"), ckpt_repo="me/x")
+    tr.build()
+    assert os.path.exists(tr.save_checkpoint()) and len(calls) == 3
+
+
+def test_restart_keeps_the_original_deadline(tmp_path, monkeypatch):
+    from slm import train as TR
+    clock = [1000.0]
+    monkeypatch.setattr(TR.time, "time", lambda: clock[0])
+    monkeypatch.setenv("TORCHELASTIC_RUN_ID", "run-a")
+    assert TR._session_start(str(tmp_path), 0) == 1000.0
+    clock[0] = 5000.0
+    assert TR._session_start(str(tmp_path), 0) == 1000.0   # restart: same launch
+    monkeypatch.setenv("TORCHELASTIC_RUN_ID", "run-b")
+    assert TR._session_start(str(tmp_path), 0) == 5000.0   # new launch: fresh clock
+    clock[0] = 9000.0
+    monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")      # not unique, so never reused
+    assert TR._session_start(str(tmp_path), 0) == 9000.0
