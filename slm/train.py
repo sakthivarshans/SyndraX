@@ -86,6 +86,7 @@ class Trainer:
     state: RunState = field(default_factory=RunState)
     world: int = 1
     rank: int = 0
+    ckpt_repo: Optional[str] = None   # private Hub model repo for checkpoints
 
     def __post_init__(self) -> None:
         self.amp = self.device.type == "cuda"
@@ -141,6 +142,12 @@ class Trainer:
         os.replace(tmp, path)
         for old in sorted(glob.glob(os.path.join(self.ckpt_dir, "ckpt_*.pt")))[:-CKPT_KEEP]:
             os.remove(old)
+        if self.ckpt_repo:
+            # Upload first, then prune the Hub copy, so a failed upload never loses the newest one.
+            from . import hub
+            hub.upload_file(path, f"ckpt/{os.path.basename(path)}", self.ckpt_repo,
+                            hub.CKPT_REPO_TYPE, message=f"checkpoint step {self.state.step}")
+            hub.prune_checkpoints(self.ckpt_repo)
         return path
 
     def load_checkpoint(self, path: str) -> None:
@@ -394,9 +401,33 @@ def _mfu(mcfg: ModelConfig, tok_s: float, device: torch.device, amp: bool) -> Op
 
 def train_entry(mcfg: ModelConfig, tcfg: TrainConfig, train_dir: str, val_dir: str,
                 time_budget_hours: Optional[float] = None,
-                max_steps: Optional[int] = None) -> dict:
-    """Build everything from scratch (or resume), then run."""
+                max_steps: Optional[int] = None,
+                data_repo: Optional[str] = None, ckpt_repo: Optional[str] = None) -> dict:
+    """Build everything from scratch (or resume), then run.
+
+    With ckpt_repo set, a fresh session first downloads the newest checkpoint
+    from the Hub (if there is no local one), so training resumes across commits.
+    With data_repo set, missing data shards are downloaded first.
+    """
     from .data import shards_for as _shards
+    from . import hub
+
+    for repo, rtype in ((ckpt_repo, hub.CKPT_REPO_TYPE), (data_repo, hub.DATA_REPO_TYPE)):
+        if repo:
+            hub.ensure_private(repo, rtype)
+    if data_repo and not _shards(train_dir, "train"):
+        hub.download_patterns(data_repo, hub.DATA_REPO_TYPE, train_dir,
+                              ["manifest.json", "*.bin", "train/*.bin", "tokenizer/*"])
+    if ckpt_repo and not glob.glob(os.path.join(tcfg.out_dir, "ckpt", "ckpt_*.pt")):
+        latest = hub.latest_checkpoint_on_hub(ckpt_repo)
+        if latest:
+            print(f"[hub] resuming: downloading {latest}", flush=True)
+            hub.download_file(ckpt_repo, hub.CKPT_REPO_TYPE, latest,
+                              os.path.join(tcfg.out_dir, "_hub"))
+            src = os.path.join(tcfg.out_dir, "_hub", latest)
+            dst_dir = os.path.join(tcfg.out_dir, "ckpt")
+            os.makedirs(dst_dir, exist_ok=True)
+            os.replace(src, os.path.join(dst_dir, os.path.basename(latest)))
 
     device = _device()
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -410,7 +441,8 @@ def train_entry(mcfg: ModelConfig, tcfg: TrainConfig, train_dir: str, val_dir: s
             torch.cuda.set_device(local)
             device = torch.device("cuda", local)
 
-    trainer = Trainer(mcfg, tcfg, tcfg.out_dir, device=device, world=world, rank=rank)
+    trainer = Trainer(mcfg, tcfg, tcfg.out_dir, device=device, world=world, rank=rank,
+                      ckpt_repo=ckpt_repo if rank == 0 else None)
     trainer.build()
     resumed = trainer.resume_if_any()
     if rank == 0:
