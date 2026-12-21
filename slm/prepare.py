@@ -9,14 +9,14 @@ in a rerun. This is documented in docs/DESIGN.md.
 from __future__ import annotations
 
 import os
+import time
 import warnings
-from typing import Dict, Iterator, List, Optional
+from typing import Iterator, List, Optional
 
 import numpy as np
 
 from . import data as D
 from . import tokenizer as T
-from .config import SPECIAL_TOKENS
 
 # Verified IDs (see docs/DATA_SOURCES.md). Every candidate is tried in order and
 # the first one that streams a text column wins.
@@ -113,15 +113,60 @@ def train_tokenizer(sources: List[D.Source], out_dir: str, max_chars: int) -> st
     return T.train_bpe(samples(), out_dir)
 
 
+def _encode_texts(tok, texts: List[str], eos: int) -> List[np.ndarray]:
+    """Batch-encode documents (much faster than one call per document)."""
+    encs = tok(texts, add_special_tokens=False)["input_ids"]
+    return [np.asarray(ids + [eos], dtype=np.uint16) for ids in encs]
+
+
+def _batched_docs(sources: List[D.Source], tok, eos: int, batch_docs: int) -> Iterator[tuple]:
+    """Yield (source_name, token_array) forever, mixing sources by the deficit rule.
+
+    Documents are picked in batches and encoded together. Token counts are
+    estimated (chars/4) while picking and corrected after encoding, so the mix
+    stays close to the target weights within a batch.
+    """
+    while True:
+        picks = []
+        for _ in range(batch_docs):
+            s = D.pick_source(sources)
+            text = next(s._iter)
+            est = max(1, len(text) // 4)
+            s.tokens += est
+            picks.append((s, text, est))
+        encoded = _encode_texts(tok, [t for _, t, _ in picks], eos)
+        for (s, _, est), ids in zip(picks, encoded):
+            s.tokens += ids.size - est
+            yield s.name, ids
+
+
 def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
             train_tokens: int, val_tokens_per_source: int, shard_tokens: int,
-            tokenizer_chars: Optional[int] = None) -> dict:
-    """Write val shards per source, then train shards, until `train_tokens` is reached."""
+            tokenizer_chars: Optional[int] = None, hub_repo: Optional[str] = None,
+            batch_docs: int = 256, log=print) -> dict:
+    """Write val shards per source, then train shards, until `train_tokens` is reached.
+
+    If hub_repo is given, the repo is created private if needed, the existing
+    manifest/shards/tokenizer are pulled first (so a later commit adds tokens
+    instead of starting over), and every new shard plus the manifest is uploaded
+    as soon as it is written.
+    """
+    t_start = time.time()
     os.makedirs(data_dir, exist_ok=True)
-    if not os.path.isdir(tok_dir) or not os.path.exists(os.path.join(tok_dir, "tokenizer.json")):
+    if hub_repo:
+        from . import hub
+        hub.ensure_private(hub_repo, hub.DATA_REPO_TYPE)
+        log(f"[hub] pulling existing data from private repo {hub_repo} ...")
+        hub.download_patterns(hub_repo, hub.DATA_REPO_TYPE, data_dir,
+                              ["manifest.json", "*.bin", "train/*.bin", "tokenizer/*"])
+
+    tok_dir = tok_dir or os.path.join(data_dir, "tokenizer")
+    if not os.path.exists(os.path.join(tok_dir, "tokenizer.json")):
         if tokenizer_chars is None:
-            raise FileNotFoundError(f"no tokenizer at {tok_dir}; run `train-tokenizer` first")
+            raise FileNotFoundError(f"no tokenizer at {tok_dir}; train it first")
+        log(f"[tokenizer] training on ~{tokenizer_chars:,} chars ...")
         train_tokenizer(sources, tok_dir, tokenizer_chars)
+        log(f"[tokenizer] saved to {tok_dir} ({time.time() - t_start:.0f}s)")
     tok = T.load(tok_dir)
     eos = tok.convert_tokens_to_ids("<|eos|>")
 
@@ -132,14 +177,29 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
     for s in sources:
         manifest["sources"][s.name] = {"hf_id": s.chosen["hf_id"], "weight": round(s.weight, 4),
                                        "license": s.chosen.get("license", "see dataset card")}
-    done_val = {sh["path"] for sh in manifest["shards"] if sh["split"] == "val"}
+
+    def push(local_path: str) -> None:
+        """Upload one file to the Hub as it is written (no-op without hub_repo)."""
+        if not hub_repo:
+            return
+        from . import hub
+        rel = os.path.relpath(local_path, data_dir).replace(os.sep, "/")
+        hub.upload_file(local_path, rel, hub_repo, hub.DATA_REPO_TYPE)
+
+    def save() -> None:
+        D.save_manifest(data_dir, manifest)
+        push(os.path.join(data_dir, "manifest.json"))
 
     # Skip documents already consumed by an earlier (partial) run.
     for s in sources:
         skip = progress.get(s.name, {}).get("docs", 0)
+        if skip:
+            log(f"[resume] skipping {skip} already-consumed docs from {s.name}")
         for _ in range(skip):
             next(s._iter)
         s.tokens = progress.get(s.name, {}).get("tokens", 0)
+
+    done_val = {sh["path"] for sh in manifest["shards"] if sh["split"] == "val"}
 
     # ---- validation shards: one per source, written first ----
     for s in sources:
@@ -148,32 +208,33 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
             continue
         buf, n = [], 0
         while n < val_tokens_per_source:
-            text = next(s._iter)
-            ids = np.asarray(tok.encode(text) + [eos], dtype=np.uint16)
-            buf.append(ids)
-            n += ids.size
+            texts = [next(s._iter) for _ in range(batch_docs)]
+            for ids in _encode_texts(tok, texts, eos):
+                buf.append(ids)
+                n += ids.size
         arr = np.concatenate(buf)[:val_tokens_per_source]
         entry = D.write_shard(os.path.join(data_dir, vname), arr)
         entry.update({"split": "val", "source": s.name, "path": vname})
         manifest["shards"].append(entry)
-        D.save_manifest(data_dir, manifest)
+        save()
+        push(os.path.join(data_dir, vname))
+        log(f"[val] {s.name}: {arr.size:,} tokens")
 
     # ---- training shards ----
     n_train = sum(sh["n_tokens"] for sh in manifest["shards"] if sh["split"] == "train")
     idx = sum(1 for sh in manifest["shards"] if sh["split"] == "train")
+    start_train = n_train
+    counts = {s.name: progress.get(s.name, {}).get("docs", 0) for s in sources}
 
-    def docs() -> Iterator[tuple]:
-        while True:
-            s = D.pick_source(sources)
-            text = next(s._iter)
-            ids = np.asarray(tok.encode(text) + [eos], dtype=np.uint16)
-            s.tokens += ids.size
-            yield s.name, ids
+    def progress_snapshot() -> dict:
+        return {s.name: {"docs": counts[s.name], "tokens": s.tokens} for s in sources}
 
     buf: List[np.ndarray] = []
     buf_n = 0
-    counts = {s.name: progress.get(s.name, {}).get("docs", 0) for s in sources}
-    for name, ids in docs():
+    t_train = time.time()
+    if n_train < train_tokens:
+        log(f"[train] target {train_tokens:,} tokens; already have {n_train:,}")
+    for name, ids in _batched_docs(sources, tok, eos, batch_docs):
         if n_train >= train_tokens:
             break
         counts[name] += 1
@@ -182,7 +243,8 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
         while buf_n >= shard_tokens and n_train < train_tokens:
             flat = np.concatenate(buf)
             shard, rest = flat[:shard_tokens], flat[shard_tokens:]
-            fname = f"train_{idx:05d}.bin"
+            fname = f"train/train_{idx:05d}.bin"
+            os.makedirs(os.path.join(data_dir, "train"), exist_ok=True)
             entry = D.write_shard(os.path.join(data_dir, fname), shard)
             entry.update({"split": "train", "path": fname})
             manifest["shards"].append(entry)
@@ -190,12 +252,22 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
             idx += 1
             buf = [rest] if rest.size else []
             buf_n = rest.size
-            manifest["progress"] = {s.name: {"docs": counts[s.name], "tokens": s.tokens}
-                                    for s in sources}
-            D.save_manifest(data_dir, manifest)
-    manifest["progress"] = {s.name: {"docs": counts[s.name], "tokens": s.tokens} for s in sources}
+            manifest["progress"] = progress_snapshot()
+            save()
+            push(os.path.join(data_dir, fname))
+            elapsed = time.time() - t_train
+            done = n_train - start_train
+            rate = done / elapsed if elapsed > 0 else 0.0
+            eta = (train_tokens - n_train) / rate / 60 if rate > 0 else float("nan")
+            log(f"[train] shard {idx}: {n_train:,}/{train_tokens:,} tokens "
+                f"({100 * n_train / train_tokens:.1f}%) | {rate:,.0f} tok/s | ETA {eta:.0f} min | "
+                + ", ".join(f"{s.name}={s.tokens:,}" for s in sources))
+
+    manifest["progress"] = progress_snapshot()
     manifest["train_tokens"] = n_train
     manifest["tokenizer"] = os.path.abspath(tok_dir)
-    D.save_manifest(data_dir, manifest)
+    save()
+    log(f"[done] {n_train:,} train tokens in {len(manifest['shards'])} shards "
+        f"({(time.time() - t_start) / 60:.1f} min)")
     return {"train_tokens": n_train, "shards": len(manifest["shards"]),
             "per_source_tokens": {s.name: s.tokens for s in sources}}
