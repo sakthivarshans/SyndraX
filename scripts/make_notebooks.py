@@ -60,9 +60,9 @@ NOTEBOOKS = {
         SETUP,
         REPOS,
         HW,
-        "!torchrun --standalone --nproc_per_node=2 -m slm.cli train --model 125m "
+        "!torchrun --standalone --nproc_per_node=2 --max-restarts=3 -m slm.cli train --model 125m "
         "--data-dir /kaggle/working/data --out /kaggle/working/runs/main "
-        "--data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} --time-budget-hours 11.25\n",
+        "--data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} --time-budget-hours 10.5 --total-steps 6000\n",
     ],
     "04_export_eval.ipynb": [
         "# 04 - Export the newest checkpoint and run the benchmark. Accelerator: None is enough.",
