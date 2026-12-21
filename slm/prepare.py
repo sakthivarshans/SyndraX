@@ -140,6 +140,21 @@ def _batched_docs(sources: List[D.Source], tok, eos: int, batch_docs: int) -> It
             yield s.name, ids
 
 
+def push_tokenizer(tok_dir: str, data_dir: str, hub_repo: str, log=print) -> None:
+    """Make sure the tokenizer is on the Hub. Without it, a later run would train a
+    NEW tokenizer whose ids do not match the shards already uploaded."""
+    from . import hub
+    existing = set(hub.list_files(hub_repo, hub.DATA_REPO_TYPE))
+    if "tokenizer/tokenizer.json" in existing:
+        return
+    for root, _, files in os.walk(tok_dir):
+        for f in files:
+            local = os.path.join(root, f)
+            rel = os.path.relpath(local, data_dir).replace(os.sep, "/")
+            hub.upload_file(local, rel, hub_repo, hub.DATA_REPO_TYPE, message="tokenizer")
+    log(f"[hub] tokenizer uploaded to {hub_repo}")
+
+
 def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
             train_tokens: int, val_tokens_per_source: int, shard_tokens: int,
             tokenizer_chars: Optional[int] = None, hub_repo: Optional[str] = None,
@@ -162,11 +177,17 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
 
     tok_dir = tok_dir or os.path.join(data_dir, "tokenizer")
     if not os.path.exists(os.path.join(tok_dir, "tokenizer.json")):
+        if any(sh.get("split") == "train" for sh in D.load_manifest(data_dir).get("shards", [])):
+            raise RuntimeError(
+                "train shards exist but the tokenizer is missing. Refusing to train a new one, "
+                "because its ids would not match the existing shards. Restore the tokenizer first.")
         if tokenizer_chars is None:
             raise FileNotFoundError(f"no tokenizer at {tok_dir}; train it first")
         log(f"[tokenizer] training on ~{tokenizer_chars:,} chars ...")
         train_tokenizer(sources, tok_dir, tokenizer_chars)
         log(f"[tokenizer] saved to {tok_dir} ({time.time() - t_start:.0f}s)")
+    if hub_repo:
+        push_tokenizer(tok_dir, data_dir, hub_repo, log)
     tok = T.load(tok_dir)
     eos = tok.convert_tokens_to_ids("<|eos|>")
 
