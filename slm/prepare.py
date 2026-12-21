@@ -237,8 +237,8 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
         entry = D.write_shard(os.path.join(data_dir, vname), arr)
         entry.update({"split": "val", "source": s.name, "path": vname})
         manifest["shards"].append(entry)
+        push(os.path.join(data_dir, vname))   # shard first, then the manifest that points to it
         save()
-        push(os.path.join(data_dir, vname))
         log(f"[val] {s.name}: {arr.size:,} tokens")
 
     # ---- training shards ----
@@ -274,8 +274,8 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
             buf = [rest] if rest.size else []
             buf_n = rest.size
             manifest["progress"] = progress_snapshot()
+            push(os.path.join(data_dir, fname))   # shard first, then the manifest that points to it
             save()
-            push(os.path.join(data_dir, fname))
             elapsed = time.time() - t_train
             done = n_train - start_train
             rate = done / elapsed if elapsed > 0 else 0.0
