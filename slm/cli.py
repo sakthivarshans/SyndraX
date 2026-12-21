@@ -145,7 +145,8 @@ def cmd_prepare(args) -> int:
                               "hf_id": s.chosen["hf_id"]} for s in sources]}))
     out = P.prepare(args.data_dir, sources, args.tokenizer, train_tokens=args.train_tokens,
                     val_tokens_per_source=args.val_tokens, shard_tokens=args.shard_tokens,
-                    tokenizer_chars=args.tokenizer_chars)
+                    tokenizer_chars=args.tokenizer_chars, hub_repo=args.hub_repo,
+                    batch_docs=args.batch_docs)
     print(_json(out))
     return 0
 
@@ -159,17 +160,33 @@ def cmd_train(args) -> int:
     if args.smoke:
         raise SystemExit("use `python -m slm.cli smoke` for the smoke run")
     res = train_entry(mcfg, tcfg, args.data_dir, args.data_dir,
-                      time_budget_hours=args.time_budget_hours, max_steps=args.max_steps)
+                      time_budget_hours=args.time_budget_hours, max_steps=args.max_steps,
+                      data_repo=args.data_repo, ckpt_repo=args.ckpt_repo)
     print(_json(res))
     return 0
 
 
 def cmd_export(args) -> int:
     import torch
-    from transformers import PreTrainedTokenizerFast  # noqa: F401
+    from . import hub
     from . import tokenizer as T
     from .export import export_folder, verify_export
     from .model import SLM
+    if args.data_repo and not os.path.exists(os.path.join(args.tokenizer, "tokenizer.json")):
+        hub.download_patterns(args.data_repo, hub.DATA_REPO_TYPE, os.path.dirname(args.tokenizer),
+                              ["tokenizer/*"])
+    if args.ckpt_repo:
+        # The Hub pull needs a checkpoint directory; it is used only if that dir has no checkpoint yet.
+        ckpt_dir = args.checkpoint
+        have_local = os.path.isdir(ckpt_dir) and any(
+            f.startswith("ckpt_") and f.endswith(".pt") for f in os.listdir(ckpt_dir))
+        if not have_local:
+            latest = hub.latest_checkpoint_on_hub(args.ckpt_repo)
+            if latest is None:
+                raise SystemExit(f"no checkpoint on the Hub repo {args.ckpt_repo}")
+            os.makedirs(ckpt_dir, exist_ok=True)
+            hub.download_file(args.ckpt_repo, hub.CKPT_REPO_TYPE, latest, os.path.join(ckpt_dir, "_hub"))
+            os.replace(os.path.join(ckpt_dir, "_hub", latest), os.path.join(ckpt_dir, os.path.basename(latest)))
     path = args.checkpoint
     if os.path.isdir(path):  # newest ckpt_*.pt in the directory
         import glob
@@ -260,11 +277,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("prepare", help="stream the mix and write shards (CPU)")
     s.add_argument("--data-dir", default="data")
-    s.add_argument("--tokenizer", default=os.path.join("data", "tokenizer"))
-    s.add_argument("--tokenizer-chars", type=int, default=1_000_000_000)
-    s.add_argument("--train-tokens", type=int, default=2_000_000_000)
+    s.add_argument("--tokenizer", default=None, help="default: <data-dir>/tokenizer")
+    s.add_argument("--tokenizer-chars", type=int, default=50_000_000)
+    s.add_argument("--train-tokens", type=int, default=100_000_000,
+                   help="TOTAL train tokens wanted; a later run adds to what exists")
     s.add_argument("--val-tokens", type=int, default=2_000_000)
-    s.add_argument("--shard-tokens", type=int, default=100_000_000)
+    s.add_argument("--shard-tokens", type=int, default=50_000_000)
+    s.add_argument("--batch-docs", type=int, default=256)
+    s.add_argument("--hub-repo", default=None,
+                   help="private HF dataset repo for shards (pulled first, pushed as written)")
     s.set_defaults(fn=cmd_prepare)
 
     s = sub.add_parser("train", help="resumable pretraining")
@@ -277,12 +298,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
     s.add_argument("--time-budget-hours", type=float, default=11.25)
     s.add_argument("--max-steps", type=int)
+    s.add_argument("--data-repo", default=None, help="private HF dataset repo with the shards")
+    s.add_argument("--ckpt-repo", default=None, help="private HF model repo for checkpoints")
     s.add_argument("--smoke", action="store_true")
     s.set_defaults(fn=cmd_train)
 
     s = sub.add_parser("export", help="export a checkpoint to a HF folder and verify it")
-    s.add_argument("--checkpoint", required=True)
+    s.add_argument("--checkpoint", required=True, help="a .pt file or a ckpt directory")
     s.add_argument("--tokenizer", required=True)
+    s.add_argument("--data-repo", default=None, help="pull the tokenizer from this Hub repo")
+    s.add_argument("--ckpt-repo", default=None, help="pull the newest checkpoint from this Hub repo")
     s.add_argument("--out", default=os.path.join("runs", "export"))
     s.set_defaults(fn=cmd_export)
 
