@@ -23,7 +23,9 @@ from __future__ import annotations
 import contextlib
 import copy
 import csv
+import datetime
 import glob
+import json
 import math
 import os
 import time
@@ -45,6 +47,17 @@ VAL_SEED_OFFSET = 10 ** 9   # validation batches use indices far from training o
 # Approximate dense fp16 tensor-core peaks (TFLOPS) for the MFU column.
 # These are nominal vendor numbers, not measurements.
 PEAK_TFLOPS_FP16 = {"Tesla T4": 65.0, "RTX 3050": 9.1}
+
+
+def _to_cpu(obj):
+    """Copy a nested state dict to host RAM (always a copy, never a view)."""
+    if torch.is_tensor(obj):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, dict):
+        return {k: _to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(_to_cpu(v) for v in obj)
+    return copy.deepcopy(obj)
 
 
 def _device() -> torch.device:
@@ -143,12 +156,50 @@ class Trainer:
         for old in sorted(glob.glob(os.path.join(self.ckpt_dir, "ckpt_*.pt")))[:-CKPT_KEEP]:
             os.remove(old)
         if self.ckpt_repo:
-            # Upload first, then prune the Hub copy, so a failed upload never loses the newest one.
-            from . import hub
-            hub.upload_file(path, f"ckpt/{os.path.basename(path)}", self.ckpt_repo,
-                            hub.CKPT_REPO_TYPE, message=f"checkpoint step {self.state.step}")
-            hub.prune_checkpoints(self.ckpt_repo)
+            self._upload_checkpoint(path)
         return path
+
+    def _upload_checkpoint(self, path: str, attempts: int = 3) -> bool:
+        """Upload, then prune older Hub copies. A Hub failure never stops training:
+        the local file is safe and the next checkpoint uploads again."""
+        from . import hub
+        for i in range(1, attempts + 1):
+            try:
+                hub.upload_file(path, f"ckpt/{os.path.basename(path)}", self.ckpt_repo,
+                                hub.CKPT_REPO_TYPE, message=f"checkpoint step {self.state.step}")
+                print(f"[hub] uploaded {os.path.basename(path)}", flush=True)
+                break
+            except Exception as e:
+                print(f"[hub] WARNING: upload attempt {i}/{attempts} failed: {e!s:.300}", flush=True)
+                if i == attempts:
+                    return False
+                time.sleep(5 * i)
+        try:
+            hub.prune_checkpoints(self.ckpt_repo)
+        except Exception as e:
+            print(f"[hub] WARNING: could not prune old checkpoints: {e!s:.300}", flush=True)
+        return True
+
+    # ------------------------------------------------------------------ #
+    # Cross-process agreement (no-ops with one process)
+    # ------------------------------------------------------------------ #
+    def _mean_across_ranks(self, value: float) -> float:
+        """Every rank gets the same loss, so skip and rollback decisions agree."""
+        if self.world == 1:
+            return value
+        import torch.distributed as dist
+        x = torch.tensor([value], dtype=torch.float32, device=self.device)
+        dist.all_reduce(x)
+        return float(x.item()) / self.world
+
+    def _rank0_decides(self, *flags: bool) -> list:
+        """Clocks differ between processes, so rank 0 decides when to save or stop."""
+        if self.world == 1:
+            return list(flags)
+        import torch.distributed as dist
+        x = torch.tensor([int(f) for f in flags], device=self.device)
+        dist.broadcast(x, src=0)
+        return [bool(v) for v in x.tolist()]
 
     def load_checkpoint(self, path: str) -> None:
         ck = torch.load(path, map_location=self.device, weights_only=False)
@@ -169,10 +220,14 @@ class Trainer:
         return False
 
     def _snapshot_state(self) -> None:
-        """In-memory last-good copy, used only for loss-spike rollback."""
+        """Last-good copy in HOST RAM, used only for loss-spike rollback.
+
+        It must not live on the GPU: for 125M the optimizer state is ~0.94 GiB, and
+        replacing a GPU copy briefly needs two of them. That caused a T4 OOM.
+        """
         self._snapshot = {
-            "model": {k: v.detach().cpu().clone() for k, v in self.raw.state_dict().items()},
-            "opt": copy.deepcopy(self.opt.state_dict()),
+            "model": _to_cpu(self.raw.state_dict()),
+            "opt": _to_cpu(self.opt.state_dict()),
             "step": self.state.step,
             "tokens": self.state.tokens_seen,
         }
@@ -250,8 +305,8 @@ class Trainer:
                     _, loss = self._run_forward(xt, yt)
                 loss = loss / tc.grad_accum
                 self.scaler.scale(loss).backward()
-            total_loss += float(loss) * tc.grad_accum
-        loss_val = total_loss / tc.grad_accum
+            total_loss += loss.item() * tc.grad_accum
+        loss_val = self._mean_across_ranks(total_loss / tc.grad_accum)
 
         # Unscale, then decide. A non-finite grad skips this step, and the
         # GradScaler lowers its scale on fp16 overflow.
@@ -292,11 +347,11 @@ class Trainer:
     def run(self, train_store: TokenStore, val_stores: Dict[str, TokenStore],
             max_steps: Optional[int] = None,
             time_budget_s: Optional[float] = None,
-            log_every: int = 10) -> dict:
+            log_every: int = 10, session_start: Optional[float] = None) -> dict:
         tc = self.tcfg
         target = max_steps if max_steps is not None else tc.total_steps
-        t_session = time.time()
-        last_ckpt = t_session
+        t_session = session_start if session_start is not None else time.time()
+        last_ckpt = time.time()
         tokens_this_session = 0
         csv_path = os.path.join(self.log_dir, "metrics.csv")
         new_csv = not os.path.exists(csv_path)
@@ -357,13 +412,16 @@ class Trainer:
                               + (f" val {val['mean']:.4f}" if val else ""), flush=True)
 
                 now = time.time()
-                if now - last_ckpt >= tc.ckpt_every_min * 60:
+                want_ckpt, want_stop = self._rank0_decides(
+                    now - last_ckpt >= tc.ckpt_every_min * 60,
+                    time_budget_s is not None and now - t_session >= time_budget_s)
+                if want_stop:            # the exit path below saves the final checkpoint
+                    stop_reason = "time_budget"
+                    break
+                if want_ckpt:
                     self._snapshot_state()
                     self.save_checkpoint()
                     last_ckpt = now
-                if time_budget_s is not None and now - t_session >= time_budget_s:
-                    stop_reason = "time_budget"
-                    break
         finally:
             csv_f.close()
             if tb is not None:
@@ -399,6 +457,52 @@ def _mfu(mcfg: ModelConfig, tok_s: float, device: torch.device, amp: bool) -> Op
     return tok_s * flops_tok / (peak * 1e12)
 
 
+def _session_start(out_dir: str, rank: int) -> float:
+    """Start time of this torchrun launch. It survives torchrun restarts, so a
+    restarted run keeps the original deadline instead of getting a new budget."""
+    run_id = os.environ.get("TORCHELASTIC_RUN_ID")
+    # "none" is torchrun's default id without --standalone; it is not unique per launch.
+    if not run_id or run_id == "none" or rank != 0:   # only rank 0's clock is used
+        return time.time()
+    path = os.path.join(out_dir, "session_start.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved["run_id"] == run_id:
+            return float(saved["start"])
+    except (OSError, ValueError, KeyError):
+        pass
+    now = time.time()
+    os.makedirs(out_dir, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"run_id": run_id, "start": now}, f)
+    return now
+
+
+def _pull_from_hub(out_dir: str, data_dir: str, data_repo: Optional[str],
+                   ckpt_repo: Optional[str]) -> None:
+    """Fetch missing shards and, if there is no local checkpoint, the newest one."""
+    from . import hub
+    from .data import shards_for
+
+    if ckpt_repo:
+        hub.ensure_private(ckpt_repo, hub.CKPT_REPO_TYPE)
+    if data_repo:
+        hub.ensure_private(data_repo, hub.DATA_REPO_TYPE)
+        if not shards_for(data_dir, "train"):
+            hub.download_patterns(data_repo, hub.DATA_REPO_TYPE, data_dir,
+                                  ["manifest.json", "*.bin", "train/*.bin", "tokenizer/*"])
+    dst_dir = os.path.join(out_dir, "ckpt")
+    if ckpt_repo and not glob.glob(os.path.join(dst_dir, "ckpt_*.pt")):
+        latest = hub.latest_checkpoint_on_hub(ckpt_repo)
+        if latest:
+            print(f"[hub] resuming: downloading {latest}", flush=True)
+            tmp = os.path.join(out_dir, "_hub")
+            hub.download_file(ckpt_repo, hub.CKPT_REPO_TYPE, latest, tmp)
+            os.makedirs(dst_dir, exist_ok=True)
+            os.replace(os.path.join(tmp, latest), os.path.join(dst_dir, os.path.basename(latest)))
+
+
 def train_entry(mcfg: ModelConfig, tcfg: TrainConfig, train_dir: str, val_dir: str,
                 time_budget_hours: Optional[float] = None,
                 max_steps: Optional[int] = None,
@@ -410,36 +514,24 @@ def train_entry(mcfg: ModelConfig, tcfg: TrainConfig, train_dir: str, val_dir: s
     With data_repo set, missing data shards are downloaded first.
     """
     from .data import shards_for as _shards
-    from . import hub
-
-    for repo, rtype in ((ckpt_repo, hub.CKPT_REPO_TYPE), (data_repo, hub.DATA_REPO_TYPE)):
-        if repo:
-            hub.ensure_private(repo, rtype)
-    if data_repo and not _shards(train_dir, "train"):
-        hub.download_patterns(data_repo, hub.DATA_REPO_TYPE, train_dir,
-                              ["manifest.json", "*.bin", "train/*.bin", "tokenizer/*"])
-    if ckpt_repo and not glob.glob(os.path.join(tcfg.out_dir, "ckpt", "ckpt_*.pt")):
-        latest = hub.latest_checkpoint_on_hub(ckpt_repo)
-        if latest:
-            print(f"[hub] resuming: downloading {latest}", flush=True)
-            hub.download_file(ckpt_repo, hub.CKPT_REPO_TYPE, latest,
-                              os.path.join(tcfg.out_dir, "_hub"))
-            src = os.path.join(tcfg.out_dir, "_hub", latest)
-            dst_dir = os.path.join(tcfg.out_dir, "ckpt")
-            os.makedirs(dst_dir, exist_ok=True)
-            os.replace(src, os.path.join(dst_dir, os.path.basename(latest)))
 
     device = _device()
     world = int(os.environ.get("WORLD_SIZE", "1"))
     rank = int(os.environ.get("RANK", "0"))
     if world > 1:
         import torch.distributed as dist
-        backend = "nccl" if device.type == "cuda" else "gloo"
-        dist.init_process_group(backend)
-        local = int(os.environ.get("LOCAL_RANK", "0"))
         if device.type == "cuda":
+            local = int(os.environ.get("LOCAL_RANK", "0"))
             torch.cuda.set_device(local)
             device = torch.device("cuda", local)
+        # Long timeout: other ranks wait while rank 0 downloads or uploads.
+        dist.init_process_group("nccl" if device.type == "cuda" else "gloo",
+                                timeout=datetime.timedelta(hours=1))
+    session_start = _session_start(tcfg.out_dir, rank)
+    if rank == 0:                        # one downloader: ranks share the same disk
+        _pull_from_hub(tcfg.out_dir, train_dir, data_repo, ckpt_repo)
+    if world > 1:
+        dist.barrier()
 
     trainer = Trainer(mcfg, tcfg, tcfg.out_dir, device=device, world=world, rank=rank,
                       ckpt_repo=ckpt_repo if rank == 0 else None)
@@ -458,6 +550,10 @@ def train_entry(mcfg: ModelConfig, tcfg: TrainConfig, train_dir: str, val_dir: s
         name = os.path.basename(p).replace("val_", "").replace(".bin", "")
         val_stores[name] = TokenStore([p])
     budget = time_budget_hours * 3600 if time_budget_hours else None
-    summary = trainer.run(train_store, val_stores, max_steps=max_steps, time_budget_s=budget)
+    summary = trainer.run(train_store, val_stores, max_steps=max_steps, time_budget_s=budget,
+                          session_start=session_start)
     summary["resumed"] = resumed
+    if world > 1:
+        dist.barrier()
+        dist.destroy_process_group()
     return summary
