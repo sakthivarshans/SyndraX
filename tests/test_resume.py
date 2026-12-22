@@ -179,3 +179,17 @@ def test_restart_keeps_the_original_deadline(tmp_path, monkeypatch):
     clock[0] = 9000.0
     monkeypatch.setenv("TORCHELASTIC_RUN_ID", "none")      # not unique, so never reused
     assert TR._session_start(str(tmp_path), 0) == 9000.0
+
+
+def test_continuing_a_finished_run_warms_the_lr_up_again(corpus_dir, tmp_path):
+    out = str(tmp_path / "run")
+    _run(corpus_dir, out, max_steps=12)                  # full schedule: ends with LR ~0
+    tr = Trainer(_mcfg(), _tcfg(out, total_steps=30, schedule_start=12), out,
+                 device=torch.device("cpu"))
+    tr.build()
+    assert tr.resume_if_any() and tr.state.step == 12
+    train, _ = _stores(corpus_dir)
+    mults = [tr.train_step(train)["lr_mult"] for _ in range(18)]
+    assert mults[0] == 0.5 and mults[1] == 1.0           # warmup over 2 steps, not a jump
+    assert mults[2:14] == [1.0] * 12                     # flat
+    assert 0.0 < mults[-1] < 1.0 and mults[-1] < mults[-2]   # decays towards step 30
