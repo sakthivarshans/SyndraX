@@ -108,6 +108,10 @@ class TrainConfig:
     warmup_steps: int = 500
     total_steps: int = 20000       # planned horizon; decay starts at (1 - decay_frac) * total
     decay_frac: float = 0.12       # final linear decay fraction (spec: 10-15%)
+    # Step where the LR schedule (warmup, flat, decay) starts. 0 for a fresh run. To keep
+    # training a finished (decayed) model, set it to that model's step: the LR warms up
+    # again instead of jumping from ~0 straight to the peak.
+    schedule_start: int = 0
     optimizer: str = "adamw"       # "adamw" | "muon"
     seed: int = 1337
     ckpt_every_min: float = 20.0
