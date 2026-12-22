@@ -162,6 +162,7 @@ def cmd_train(args) -> int:
     mcfg = PRESETS[args.model] if args.model in PRESETS else ModelConfig()
     tcfg = TrainConfig(seq_len=mcfg.block_size, micro_batch=args.micro_batch,
                        grad_accum=args.grad_accum, total_steps=args.total_steps,
+                       schedule_start=args.schedule_start,
                        optimizer=args.optimizer, out_dir=args.out, data_dir=args.data_dir)
     if args.smoke:
         raise SystemExit("use `python -m slm.cli smoke` for the smoke run")
@@ -302,6 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--micro-batch", type=int, default=8)
     s.add_argument("--grad-accum", type=int, default=8)
     s.add_argument("--total-steps", type=int, default=20000)
+    s.add_argument("--schedule-start", type=int, default=0,
+                   help="continue a finished run: LR warms up again from this step")
     s.add_argument("--optimizer", default="adamw", choices=["adamw", "muon"])
     s.add_argument("--time-budget-hours", type=float, default=11.25)
     s.add_argument("--max-steps", type=int)
