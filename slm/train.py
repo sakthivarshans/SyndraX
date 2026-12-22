@@ -287,7 +287,8 @@ class Trainer:
     def train_step(self, train_store: TokenStore) -> dict:
         tc = self.tcfg
         step = self.state.step
-        mult = wsd_multiplier(step, tc.warmup_steps, tc.total_steps, tc.decay_frac)
+        mult = wsd_multiplier(max(0, step - tc.schedule_start), tc.warmup_steps,
+                              tc.total_steps - tc.schedule_start, tc.decay_frac)
         self.opt.set_lr_multiplier(mult)
         self.opt.zero_grad(set_to_none=True)
 
