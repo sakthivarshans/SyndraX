@@ -54,3 +54,8 @@ def test_muon_gets_only_block_matrices():
     # the embedding (tied with lm_head) must be on AdamW
     emb = m.embed_tokens.weight
     assert any(p is emb for g in adam.param_groups for p in g["params"])
+
+
+def test_default_schedule_start_leaves_a_fresh_run_unchanged():
+    from slm.config import TrainConfig
+    assert TrainConfig().schedule_start == 0
