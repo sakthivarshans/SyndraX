@@ -140,13 +140,13 @@ def cmd_plan(args) -> int:
 
 def cmd_prepare(args) -> int:
     from . import prepare as P
-    sources = P.resolve_sources(P.PRETRAIN_SOURCES)
+    sources = P.resolve_sources(P.MIXES[args.mix])
     print(_json({"sources": [{"name": s.name, "weight": round(s.weight, 3),
                               "hf_id": s.chosen["hf_id"]} for s in sources]}))
     out = P.prepare(args.data_dir, sources, args.tokenizer, train_tokens=args.train_tokens,
                     val_tokens_per_source=args.val_tokens, shard_tokens=args.shard_tokens,
                     tokenizer_chars=args.tokenizer_chars, hub_repo=args.hub_repo,
-                    batch_docs=args.batch_docs)
+                    batch_docs=args.batch_docs, decontaminate=args.decontaminate)
     print(_json(out))
     return 0
 
@@ -228,17 +228,65 @@ def cmd_benchmark(args) -> int:
     if shutil.which("lm_eval") is None:
         print("lm-evaluation-harness is not installed. Install with: pip install 'slm[eval]'")
         return 2
-    tasks = "hellaswag,arc_easy,arc_challenge,piqa,winogrande,lambada_openai,openbookqa"
+    import torch
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = "float16" if device.startswith("cuda") else "float32"   # fp16 is slow/unsupported on CPU
     rows = {}
     for name in [args.model_dir] + args.baselines:
-        out = os.path.join(args.out, name.replace("/", "__"))
-        cmd = ["lm_eval", "--model", "hf", "--model_args",
-               f"pretrained={name},dtype=float16", "--tasks", tasks,
-               "--batch_size", "8", "--output_path", out]
+        out = os.path.join(args.out, name.replace("/", "__").replace(os.sep, "__"))
+        cmd = ["lm_eval", "--model", "hf", "--model_args", f"pretrained={name},dtype={dtype}",
+               "--tasks", args.tasks, "--device", device, "--batch_size", str(args.batch_size),
+               "--output_path", out]
+        if args.limit:
+            cmd += ["--limit", str(args.limit)]
         subprocess.run(cmd, check=True)
-        rows[name] = out
-    print(_json(rows))
+        rows[name] = lm_eval_scores(out)
+    print(compare_table(rows, ours=args.model_dir))
+    if args.limit:
+        print(f"\nNOTE: --limit {args.limit}: a sample of each test, not the full benchmark.")
     return 0
+
+
+# Main metric per task: length-normalised accuracy where lm-eval reports it.
+_MAIN_METRIC = {"hellaswag": "acc_norm", "arc_easy": "acc_norm", "arc_challenge": "acc_norm",
+                "piqa": "acc_norm", "openbookqa": "acc_norm", "winogrande": "acc",
+                "lambada_openai": "acc"}
+
+
+def lm_eval_scores(out_dir: str) -> dict:
+    """{task: {metric: value}} from the newest lm-eval results file under out_dir."""
+    import glob
+    files = sorted(glob.glob(os.path.join(out_dir, "**", "results_*.json"), recursive=True),
+                   key=os.path.getmtime)
+    if not files:
+        raise SystemExit(f"no lm-eval results under {out_dir}")
+    with open(files[-1], encoding="utf-8") as f:
+        res = json.load(f)["results"]
+    out = {}
+    for task, m in res.items():
+        # "acc,none" -> "acc"; "acc_stderr,none" -> "acc_stderr"
+        out[task] = {k.split(",")[0]: v for k, v in m.items() if isinstance(v, (int, float))}
+    return out
+
+
+def compare_table(rows: dict, ours: str) -> str:
+    """Markdown table: one row per task, one column per model, our margin last."""
+    names = list(rows)
+    tasks = sorted({t for r in rows.values() for t in r})
+    head = "| task (metric) | " + " | ".join(names) + " | ours - best other |"
+    lines = [head, "|" + "---|" * (len(names) + 2)]
+    for t in tasks:
+        metric = _MAIN_METRIC.get(t, "acc")
+        vals = {n: rows[n].get(t, {}).get(metric) for n in names}
+        cells = [f"{100 * v:.1f}" if v is not None else "-" for v in vals.values()]
+        others = [v for n, v in vals.items() if n != ours and v is not None]
+        margin = (f"{100 * (vals[ours] - max(others)):+.1f}"
+                  if vals.get(ours) is not None and others else "-")
+        lines.append(f"| {t} ({metric}) | " + " | ".join(cells) + f" | {margin} |")
+    if any("lambada_openai" in r for r in rows.values()):
+        ppl = [f"{rows[n].get('lambada_openai', {}).get('perplexity', float('nan')):.1f}" for n in names]
+        lines.append("| lambada_openai (perplexity, lower is better) | " + " | ".join(ppl) + " | - |")
+    return "\n".join(lines)
 
 
 def cmd_publish(args) -> int:
@@ -292,6 +340,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--val-tokens", type=int, default=2_000_000)
     s.add_argument("--shard-tokens", type=int, default=50_000_000)
     s.add_argument("--batch-docs", type=int, default=256)
+    s.add_argument("--mix", default="base", choices=["base", "phase2"],
+                   help="base: the first 1B-token mix; phase2: more web text + public-domain books")
+    s.add_argument("--decontaminate", action="store_true",
+                   help="drop documents sharing a 13-gram with LAMBADA/HellaSwag/ARC/PIQA test items")
     s.add_argument("--hub-repo", default=None,
                    help="private HF dataset repo for shards (pulled first, pushed as written)")
     s.set_defaults(fn=cmd_prepare)
@@ -326,9 +378,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("benchmark", help="lm-eval on the export and baselines")
     s.add_argument("--model-dir", default=os.path.join("runs", "export"))
-    s.add_argument("--baselines", nargs="*", default=["openai-community/gpt2",
-                                                     "EleutherAI/pythia-160m",
-                                                     "HuggingFaceTB/SmolLM-135M"])
+    s.add_argument("--baselines", nargs="*", default=["openai-community/gpt2"])
+    s.add_argument("--tasks", default="hellaswag,arc_easy,arc_challenge,piqa,winogrande,"
+                                      "lambada_openai,openbookqa")
+    s.add_argument("--limit", type=int, default=None, help="sample per task (for a quick look only)")
+    s.add_argument("--device", default=None, help="default: cuda if available, else cpu")
+    s.add_argument("--batch-size", type=int, default=8)
     s.add_argument("--out", default=os.path.join("runs", "bench"))
     s.set_defaults(fn=cmd_benchmark)
 
