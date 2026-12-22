@@ -3,7 +3,8 @@
 Run order (each is its own Kaggle notebook):
   1. 01_smoke_cpu          CPU, 2 min: proves the pipeline works end to end.
   2. 02_prepare_data       CPU, repeat until the token target is reached (each run adds data).
-  3. 03_pretrain_gpu       GPU T4 x2, 11.25 h per commit; re-run to resume from the Hub checkpoint.
+                           Phase 2 adds 2B tokens (web + public-domain books), benchmark-decontaminated.
+  3. 03_pretrain_gpu       GPU T4 x2, ~10 h per commit; re-run to resume from the Hub checkpoint.
   4. 04_export_eval        export the newest checkpoint and run the benchmark.
 """
 import json
@@ -47,31 +48,39 @@ NOTEBOOKS = {
     ],
     "02_prepare_data.ipynb": [
         "# 02 - Prepare data (CPU). Accelerator: None. Re-run to add more tokens.\n"
-        "# Each run pulls what exists from the private Hub repo, adds shards, and pushes them back.",
+        "# Each run pulls what exists from the private Hub repo, adds shards, and pushes them back.\n"
+        "# Run ONE of the two cells below. Re-running the same cell resumes where it stopped.",
         SETUP,
         REPOS,
-        "# Target = TOTAL training tokens wanted across all runs. Start small, raise it later.\n"
+        "# Phase 1 (done if you already have 1B tokens): tokenizer + the base mix.\n"
+        "# !python -m slm.cli prepare --data-dir /kaggle/working/data --hub-repo {DATA_REPO} "
+        "--tokenizer-chars 50000000 --train-tokens 1000000000 --shard-tokens 50000000\n",
+        "# Phase 2: +2B tokens (more web text from unread files, public-domain books), same tokenizer.\n"
+        "# Documents overlapping the benchmark test sets (13-grams) are dropped.\n"
         "!python -m slm.cli prepare --data-dir /kaggle/working/data --hub-repo {DATA_REPO} "
-        "--tokenizer-chars 50000000 --train-tokens 100000000 --shard-tokens 50000000\n",
+        "--mix phase2 --decontaminate --train-tokens 3000000000 --shard-tokens 50000000\n",
     ],
     "03_pretrain_gpu.ipynb": [
         "# 03 - Pretraining (GPU T4 x2). Accelerator: GPU T4 x2. Re-run the same notebook to resume.\n"
-        "# Stops itself at 11.25 h, saving a checkpoint to the Hub first.",
+        "# Continues the finished 6000-step model to 21000 steps over ~3 sessions (LR warms up again).\n"
+        "# Keep --total-steps and --schedule-start the same in every session.",
         SETUP,
         REPOS,
         HW,
         "!torchrun --standalone --nproc_per_node=2 --max-restarts=3 -m slm.cli train --model 125m "
         "--data-dir /kaggle/working/data --out /kaggle/working/runs/main "
-        "--data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} --time-budget-hours 10.5 --total-steps 6000\n",
+        "--data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} --time-budget-hours 9.75 --total-steps 21000 --schedule-start 6000\n",
     ],
     "04_export_eval.ipynb": [
-        "# 04 - Export the newest checkpoint and run the benchmark. Accelerator: None is enough.",
+        "# 04 - Export the newest checkpoint and run the benchmark. Accelerator: None (uses no GPU quota).",
         SETUP,
         REPOS,
         "!python -m slm.cli export --checkpoint /kaggle/working/runs/main/ckpt "
         "--tokenizer /kaggle/working/data/tokenizer --data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} "
         "--out /kaggle/working/runs/export\n",
-        "# The benchmark needs lm-evaluation-harness, which is not installed by default.\n"
+        "# Full benchmark: our model vs GPT-2 (124M), same 7 tests, same settings, no sampling.\n"
+        "# On CPU this takes a few hours; it uses no GPU quota. Prints a side-by-side table.\n"
+        "%cd /kaggle/working/slm\n"
         "!pip install -q lm-eval\n"
         "!python -m slm.cli benchmark --model-dir /kaggle/working/runs/export --out /kaggle/working/runs/bench\n",
     ],
