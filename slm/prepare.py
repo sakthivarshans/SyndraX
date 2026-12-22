@@ -8,10 +8,13 @@ in a rerun. This is documented in docs/DESIGN.md.
 """
 from __future__ import annotations
 
+import hashlib
+import itertools
 import os
+import re
 import time
 import warnings
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
@@ -35,28 +38,137 @@ PRETRAIN_SOURCES = [
 ]
 
 
+# Phase 2, added on top of the first 1B tokens (same tokenizer, so training continues).
+# - More of the same web text, read from the second half of each dataset's files. Phase 1
+#   read from the first file onward and used a tiny fraction, so the two never overlap.
+#   A dataset with only one file cannot be offset and is dropped (with a warning).
+# - Public-domain books: long narrative text, which the first mix lacked (LAMBADA).
+# - No code: none of the target benchmarks use it, and phase 1 already has 0.1B tokens.
+PHASE2_SOURCES = [
+    {"name": "fineweb-edu-2", "weight": 0.40, "val": False, "candidates": [
+        {"hf_id": "HuggingFaceFW/fineweb-edu", "config": "sample-10BT", "split": "train",
+         "field": "text", "start_fraction": 0.5},
+    ]},
+    {"name": "dclm-2", "weight": 0.35, "val": False, "candidates": [
+        {"hf_id": "mlfoundations/dclm-baseline-1.0", "config": None, "split": "train",
+         "field": "text", "start_fraction": 0.5},
+    ]},
+    {"name": "books", "weight": 0.25, "candidates": [
+        {"hf_id": "manu/project_gutenberg", "config": None, "split": "en", "field": "text",
+         "clean": "gutenberg", "license": "public domain (Project Gutenberg)"},
+    ]},
+]
+MIXES = {"base": PRETRAIN_SOURCES, "phase2": PHASE2_SOURCES}
+
+# Benchmark test sets kept OUT of the training data (13-gram overlap, as in GPT-3).
+# Items shorter than 13 words cannot be matched this way; that limit is reported.
+BENCHMARK_SETS = [
+    ("EleutherAI/lambada_openai", "default", "test", lambda r: [r["text"]]),
+    ("Rowan/hellaswag", None, "validation", lambda r: [r["ctx"] + " " + e for e in r["endings"]]),
+    ("allenai/ai2_arc", "ARC-Easy", "test",
+     lambda r: [r["question"] + " " + t for t in r["choices"]["text"]]),
+    ("allenai/ai2_arc", "ARC-Challenge", "test",
+     lambda r: [r["question"] + " " + t for t in r["choices"]["text"]]),
+    ("baber/piqa", None, "validation", lambda r: [r["goal"] + " " + r["sol1"], r["goal"] + " " + r["sol2"]]),
+]
+
+_GUTENBERG_START = re.compile(r"\*\*\* ?START OF (THE|THIS) PROJECT GUTENBERG[^\n]*\n", re.I)
+_GUTENBERG_END = re.compile(r"\*\*\* ?END OF (THE|THIS) PROJECT GUTENBERG", re.I)
+
+
+def strip_gutenberg(text: str) -> str:
+    """Drop the Project Gutenberg licence header and footer, keep the book."""
+    m = _GUTENBERG_START.search(text)
+    if m:
+        text = text[m.end():]
+    m = _GUTENBERG_END.search(text)
+    if m:
+        text = text[:m.start()]
+    return text.strip()
+
+
+def _rows_from(ds, start_fraction: Optional[float], name: str):
+    """Iterate rows, optionally starting at a later file (skips files without reading them)."""
+    if not start_fraction:
+        return iter(ds)
+    n = ds.num_shards
+    first = int(n * start_fraction)
+    if n < 2 or first < 1:
+        raise ValueError(f"{name} has {n} file(s): cannot start past the data already used")
+
+    def gen():
+        for j in range(first, n):
+            yield from ds.shard(num_shards=n, index=j)
+    return gen()
+
+
 def _open_stream(cand: dict):
     """Open a streaming iterator over the candidate's text field, or raise."""
     from datasets import load_dataset
     ds = load_dataset(cand["hf_id"], cand["config"], split=cand["split"], streaming=True)
-    it = iter(ds)
+    it = _rows_from(ds, cand.get("start_fraction"), cand["hf_id"])
     first = next(it)
     if cand["field"] not in first:
         raise KeyError(f"{cand['hf_id']} has no '{cand['field']}' column "
                        f"(columns: {list(first.keys())})")
+    books = cand.get("clean") == "gutenberg"
+    seen: set = set()
+
+    def keep(text: str) -> bool:
+        """Books only: drop near-empty texts and repeated copies of the same book."""
+        if not books:
+            return True
+        if len(text) < 1000:
+            return False
+        key = hashlib.sha1(text[:20000].encode("utf-8", "ignore")).digest()
+        if key in seen:
+            return False
+        seen.add(key)
+        return True
 
     def gen():
-        yield first[cand["field"]]
-        for row in it:
-            yield row[cand["field"]]
+        for row in itertools.chain([first], it):
+            text = row[cand["field"]]
+            text = strip_gutenberg(text) if books else text
+            if keep(text):
+                yield text
     return gen()
+
+
+def benchmark_ngrams(n: int = 13, sets=None) -> Tuple[set, dict]:
+    """13-grams of the benchmark test sets, and how many items each set contributed."""
+    from datasets import load_dataset
+    grams: set = set()
+    report = {}
+    for hf_id, cfg, split, texts in (sets or BENCHMARK_SETS):
+        ds = load_dataset(hf_id, cfg, split=split)
+        items = matchable = 0
+        for row in ds:
+            items += 1
+            got = set()
+            for t in texts(row):
+                got |= D.ngrams(t, n)
+            matchable += bool(got)
+            grams |= got
+        report[f"{hf_id}/{cfg or ''}/{split}"] = {"items": items, "matchable_items": matchable}
+    return grams, report
+
+
+def _decontaminated(it: Iterator[str], grams: set, dropped: dict, name: str, n: int = 13):
+    """Pass documents through, skipping any that share an n-gram with a benchmark item."""
+    for text in it:
+        if D.has_ngram(text, grams, n):
+            dropped[name] = dropped.get(name, 0) + 1
+            continue
+        yield text
 
 
 def resolve_sources(spec: List[dict]) -> List[D.Source]:
     """Pick the first working candidate for each source; drop the rest and renormalise."""
     out: List[D.Source] = []
     for s in spec:
-        src = D.Source(name=s["name"], weight=s["weight"], candidates=s["candidates"])
+        src = D.Source(name=s["name"], weight=s["weight"], candidates=s["candidates"],
+                       val=s.get("val", True))
         for cand in s["candidates"]:
             try:
                 src._iter = _open_stream(cand)
@@ -158,7 +270,8 @@ def push_tokenizer(tok_dir: str, data_dir: str, hub_repo: str, log=print) -> Non
 def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
             train_tokens: int, val_tokens_per_source: int, shard_tokens: int,
             tokenizer_chars: Optional[int] = None, hub_repo: Optional[str] = None,
-            batch_docs: int = 256, log=print) -> dict:
+            batch_docs: int = 256, log=print, decontaminate: bool = False,
+            benchmark_sets=None) -> dict:
     """Write val shards per source, then train shards, until `train_tokens` is reached.
 
     If hub_repo is given, the repo is created private if needed, the existing
@@ -211,6 +324,16 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
         D.save_manifest(data_dir, manifest)
         push(os.path.join(data_dir, "manifest.json"))
 
+    # Filter before the resume skip below, so skipped counts refer to the same stream.
+    dropped = manifest.get("decontamination", {}).get("dropped_docs", {})
+    if decontaminate:
+        log("[decontaminate] loading benchmark test sets ...")
+        grams, bench = benchmark_ngrams(sets=benchmark_sets)
+        log(f"[decontaminate] {len(grams):,} distinct 13-grams from {len(bench)} sets")
+        for s in sources:
+            s._iter = _decontaminated(s._iter, grams, dropped, s.name)
+        manifest["decontamination"] = {"n": 13, "sets": bench, "dropped_docs": dropped}
+
     # Skip documents already consumed by an earlier (partial) run.
     for s in sources:
         skip = progress.get(s.name, {}).get("docs", 0)
@@ -225,7 +348,7 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
     # ---- validation shards: one per source, written first ----
     for s in sources:
         vname = f"val_{s.name}.bin"
-        if vname in done_val:
+        if vname in done_val or not s.val:
             continue
         buf, n = [], 0
         while n < val_tokens_per_source:
@@ -248,7 +371,10 @@ def prepare(data_dir: str, sources: List[D.Source], tok_dir: str,
     counts = {s.name: progress.get(s.name, {}).get("docs", 0) for s in sources}
 
     def progress_snapshot() -> dict:
-        return {s.name: {"docs": counts[s.name], "tokens": s.tokens} for s in sources}
+        # Keep other mixes' entries: without them, re-running an earlier mix would
+        # start its streams from the beginning and write duplicate data.
+        return {**progress, **{s.name: {"docs": counts[s.name], "tokens": s.tokens}
+                               for s in sources}}
 
     buf: List[np.ndarray] = []
     buf_n = 0
