@@ -105,6 +105,7 @@ class Source:
     candidates: List[dict]          # ordered list of {hf_id, config, split, field, license}
     chosen: Optional[dict] = None   # filled in when a candidate loads successfully
     tokens: int = 0                 # running token count (for the deficit scheduler)
+    val: bool = True                # write a validation shard for this source
 
 
 def renormalise(sources: List[Source]) -> List[Source]:
@@ -160,6 +161,14 @@ _WORD = re.compile(r"[a-z0-9]+")
 def ngrams(text: str, n: int = 13) -> set:
     words = _WORD.findall(text.lower())
     return {tuple(words[i:i + n]) for i in range(len(words) - n + 1)}
+
+
+def has_ngram(text: str, grams: set, n: int = 13) -> bool:
+    """True if the text shares at least one n-gram with `grams` (stops at the first hit)."""
+    if not grams:
+        return False
+    words = _WORD.findall(text.lower())
+    return any(tuple(words[i:i + n]) in grams for i in range(len(words) - n + 1))
 
 
 def contamination_report(train_docs: Iterable[str], eval_docs: Iterable[str], n: int = 13) -> dict:
