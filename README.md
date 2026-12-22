@@ -18,7 +18,7 @@ In notebooks 2–4, edit the `DATA_REPO` and `CKPT_REPO` lines in the second cel
 ## Local commands
 ```bash
 pip install -e ".[dev]"
-CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (65 tests)
+CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (71 tests)
 python -m slm.cli smoke --out runs/smoke             # end to end on a tiny config
 ```
 
