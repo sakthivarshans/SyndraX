@@ -98,3 +98,56 @@ def test_refuses_to_retrain_tokenizer_when_shards_exist(tmp_path):
     with _pt.raises(RuntimeError, match="Refusing to train a new one"):
         P.prepare(str(data), [], str(data / "tokenizer"), 1, 1, 1, tokenizer_chars=10,
                   log=lambda *a: None)
+
+
+class _Lfs:
+    def __init__(self, sha256):
+        self.sha256 = sha256
+
+
+class _TreeFile:
+    def __init__(self, path, sha256=None):
+        self.path, self.lfs = path, (_Lfs(sha256) if sha256 else None)
+
+
+class _LfsFile:
+    def __init__(self, filename, oid, size):
+        self.filename, self.file_oid, self.size = filename, oid, size
+
+
+class StorageApi(FakeApi):
+    def __init__(self, tree, lfs):
+        super().__init__()
+        self.tree, self.lfs, self.purged = tree, lfs, []
+
+    def list_repo_tree(self, *a, **k):
+        return list(self.tree)
+
+    def list_lfs_files(self, *a, **k):
+        return list(self.lfs)
+
+    def permanently_delete_lfs_files(self, repo, files, **k):
+        self.purged += [f.filename for f in files]
+
+
+def test_free_deleted_checkpoints_purges_only_history(monkeypatch):
+    """Regression: pruned checkpoints stayed in history and filled the private storage."""
+    api = StorageApi(
+        tree=[_TreeFile("ckpt/ckpt_00000300.pt", "c"), _TreeFile("ckpt/ckpt_00000400.pt", "d"),
+              _TreeFile("README.md")],
+        lfs=[_LfsFile("ckpt/ckpt_00000100.pt", "a", 1_500_000_000),
+             _LfsFile("ckpt/ckpt_00000200.pt", "b", 1_500_000_000),
+             _LfsFile("ckpt/ckpt_00000300.pt", "c", 1_500_000_000),    # current: kept
+             _LfsFile("ckpt/ckpt_00000400.pt", "d", 1_500_000_000),    # current: kept
+             _LfsFile("ckpt/ckpt_00000400.pt", "e", 1_500_000_000),    # older copy, same name
+             _LfsFile("export/model.safetensors", "f", 500_000_000)])  # not a checkpoint: kept
+    monkeypatch.setattr(hub, "_api", lambda: api)
+    assert hub.free_deleted_checkpoints("me/x") == 3 * 1_500_000_000
+    assert api.purged == ["ckpt/ckpt_00000100.pt", "ckpt/ckpt_00000200.pt", "ckpt/ckpt_00000400.pt"]
+
+
+def test_nothing_to_free_makes_no_delete_call(monkeypatch):
+    api = StorageApi(tree=[_TreeFile("ckpt/ckpt_00000300.pt", "c")],
+                     lfs=[_LfsFile("ckpt/ckpt_00000300.pt", "c", 1)])
+    monkeypatch.setattr(hub, "_api", lambda: api)
+    assert hub.free_deleted_checkpoints("me/x") == 0 and api.purged == []
