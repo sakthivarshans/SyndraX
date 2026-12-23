@@ -66,6 +66,24 @@ def prune_checkpoints(repo: str, keep: int = CKPT_KEEP_ON_HUB) -> List[str]:
     return old
 
 
+def free_deleted_checkpoints(repo: str) -> int:
+    """Permanently delete checkpoint copies that are only in the repo's history.
+
+    `delete_file` removes a file from the current version, but the Hub keeps it in the
+    history, and history counts against private storage. Checkpoints are 1.5 GB each,
+    so pruning alone filled the storage. Files still in the current version are kept,
+    matched by content hash. Returns the number of bytes freed.
+    """
+    api = _api()
+    current = {f.lfs.sha256 for f in api.list_repo_tree(repo, repo_type=CKPT_REPO_TYPE, recursive=True)
+               if getattr(f, "lfs", None) is not None}
+    stale = [f for f in api.list_lfs_files(repo, repo_type=CKPT_REPO_TYPE)
+             if f.filename.startswith("ckpt/") and f.file_oid not in current]
+    if stale:
+        api.permanently_delete_lfs_files(repo, stale, repo_type=CKPT_REPO_TYPE)
+    return sum(f.size for f in stale)
+
+
 def latest_checkpoint_on_hub(repo: str) -> Optional[str]:
     files = sorted(f for f in list_files(repo, CKPT_REPO_TYPE)
                    if f.startswith("ckpt/ckpt_") and f.endswith(".pt"))
