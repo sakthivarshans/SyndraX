@@ -159,6 +159,7 @@ def test_failed_upload_does_not_stop_training(corpus_dir, tmp_path, monkeypatch)
         calls.append(1)
         raise OSError("network down")
     monkeypatch.setattr(hub, "upload_file", boom)
+    monkeypatch.setattr(hub, "free_deleted_checkpoints", lambda repo: 0)   # no network in tests
     monkeypatch.setattr(TR.time, "sleep", lambda s: None)
     out = str(tmp_path / "U")
     tr = Trainer(_mcfg(), _tcfg(out), out, device=torch.device("cpu"), ckpt_repo="me/x")
@@ -193,3 +194,22 @@ def test_continuing_a_finished_run_warms_the_lr_up_again(corpus_dir, tmp_path):
     assert mults[0] == 0.5 and mults[1] == 1.0           # warmup over 2 steps, not a jump
     assert mults[2:14] == [1.0] * 12                     # flat
     assert 0.0 < mults[-1] < 1.0 and mults[-1] < mults[-2]   # decays towards step 30
+
+
+def test_storage_limit_frees_old_checkpoints_and_retries(corpus_dir, tmp_path, monkeypatch):
+    from slm import hub, train as TR
+    events = []
+
+    def upload(*a, **k):
+        events.append("upload")
+        if events.count("upload") == 1:
+            raise OSError("Private storage limit reached for user x, please upgrade your plan")
+    monkeypatch.setattr(hub, "upload_file", upload)
+    monkeypatch.setattr(hub, "prune_checkpoints", lambda repo: events.append("prune"))
+    monkeypatch.setattr(hub, "free_deleted_checkpoints", lambda repo: events.append("free") or 0)
+    monkeypatch.setattr(TR.time, "sleep", lambda s: None)
+    out = str(tmp_path / "S")
+    tr = Trainer(_mcfg(), _tcfg(out), out, device=torch.device("cpu"), ckpt_repo="me/x")
+    tr.build()
+    tr.save_checkpoint()
+    assert events == ["upload", "free", "upload", "prune", "free"]
