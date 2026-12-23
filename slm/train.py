@@ -160,8 +160,8 @@ class Trainer:
         return path
 
     def _upload_checkpoint(self, path: str, attempts: int = 3) -> bool:
-        """Upload, then prune older Hub copies. A Hub failure never stops training:
-        the local file is safe and the next checkpoint uploads again."""
+        """Upload, then prune older Hub copies and free their storage. A Hub failure
+        never stops training: the local file is safe and the next checkpoint uploads again."""
         from . import hub
         for i in range(1, attempts + 1):
             try:
@@ -171,6 +171,8 @@ class Trainer:
                 break
             except Exception as e:
                 print(f"[hub] WARNING: upload attempt {i}/{attempts} failed: {e!s:.300}", flush=True)
+                if "storage limit" in str(e).lower():
+                    _free_hub_storage(self.ckpt_repo)    # then retry
                 if i == attempts:
                     return False
                 time.sleep(5 * i)
@@ -178,6 +180,7 @@ class Trainer:
             hub.prune_checkpoints(self.ckpt_repo)
         except Exception as e:
             print(f"[hub] WARNING: could not prune old checkpoints: {e!s:.300}", flush=True)
+        _free_hub_storage(self.ckpt_repo)
         return True
 
     # ------------------------------------------------------------------ #
@@ -480,6 +483,17 @@ def _session_start(out_dir: str, rank: int) -> float:
     return now
 
 
+def _free_hub_storage(ckpt_repo: str) -> None:
+    """Free the storage held by pruned checkpoints. Never raises."""
+    from . import hub
+    try:
+        freed = hub.free_deleted_checkpoints(ckpt_repo)
+        if freed:
+            print(f"[hub] freed {freed / 1e9:.1f} GB of old checkpoint copies", flush=True)
+    except Exception as e:
+        print(f"[hub] WARNING: could not free old checkpoint storage: {e!s:.300}", flush=True)
+
+
 def _pull_from_hub(out_dir: str, data_dir: str, data_repo: Optional[str],
                    ckpt_repo: Optional[str]) -> None:
     """Fetch missing shards and, if there is no local checkpoint, the newest one."""
@@ -488,6 +502,7 @@ def _pull_from_hub(out_dir: str, data_dir: str, data_repo: Optional[str],
 
     if ckpt_repo:
         hub.ensure_private(ckpt_repo, hub.CKPT_REPO_TYPE)
+        _free_hub_storage(ckpt_repo)     # earlier sessions may have filled the storage
     if data_repo:
         hub.ensure_private(data_repo, hub.DATA_REPO_TYPE)
         if not shards_for(data_dir, "train"):
