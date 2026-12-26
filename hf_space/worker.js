@@ -17,7 +17,6 @@ async function load(local) {
       }
     },
   });
-  self.postMessage({ type: "ready" });
   return generator;
 }
 
@@ -25,6 +24,7 @@ self.onmessage = async ({ data }) => {
   try {
     const gen = await load(data.local);
     if (data.type !== "generate") return;
+    self.postMessage({ type: "ready" }); // every run, not only the first load
     const streamer = new TextStreamer(gen.tokenizer, {
       skip_prompt: true,
       skip_special_tokens: true,
