@@ -23,11 +23,14 @@ print(tok.decode(out[0], skip_special_tokens=True))
 
 It is a base model: it continues text, does not chat, and often states wrong facts.
 
-## Run the demo locally
-```bash
-pip install -r space/requirements.txt
-streamlit run space/app.py      # SYNDRAX_MODEL=<folder or Hub id> to use another copy
-```
+## Demos
+- **In the browser (Hugging Face Space, free):** [`hf_space/`](hf_space) runs an 8-bit copy of the model on the
+  visitor's device with Transformers.js. How it was built and measured: [docs/WEB_DEMO.md](docs/WEB_DEMO.md).
+- **Streamlit (your machine, or Streamlit Community Cloud):**
+  ```bash
+  pip install -r space/requirements.txt
+  streamlit run space/app.py      # SYNDRAX_MODEL=<folder or Hub id> to use another copy
+  ```
 
 ## Run order on Kaggle
 
@@ -46,7 +49,7 @@ In notebooks 2–4, edit the `DATA_REPO` and `CKPT_REPO` lines in the second cel
 ## Local commands
 ```bash
 pip install -e ".[dev]"
-CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (76 tests)
+CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (79 tests)
 python -m slm.cli smoke --out runs/smoke             # end to end on a tiny config
 ```
 
@@ -60,4 +63,5 @@ python -m slm.cli smoke --out runs/smoke             # end to end on a tiny conf
 | `export` | works, and can pull the checkpoint and tokenizer from the Hub |
 | `benchmark` | runs lm-eval on the export and GPT-2 and prints a comparison table (run on Kaggle CPU) |
 | `sft` | **not implemented** (exits with an error) |
-| `publish` | private only, needs `--yes`; `--repo-type space` for the demo |
+| `publish` | private only, needs `--yes`; `--repo-type space` for a Docker Space (needs HF PRO) |
+| `publish-web` | adds the 8-bit ONNX to the public model and publishes the free in-browser Space |
