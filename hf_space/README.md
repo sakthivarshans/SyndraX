@@ -9,7 +9,7 @@ pinned: false
 license: apache-2.0
 models:
   - sakthivarshans/SyndraX-125M
-short_description: A 126M language model trained from scratch. Runs in your browser.
+short_description: A 126M model trained from scratch, runs in your browser
 ---
 
 # SyndraX demo
