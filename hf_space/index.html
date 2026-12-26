@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SyndraX</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink: #191919; --ink2: #666; --line: #e4e4e4; --soft: #f4f4f4; --accent: #257de0; --surface: #fff; }
+  @media (prefers-color-scheme: dark) {
+    :root { --ink: #efefef; --ink2: #9c9c9c; --line: #383838; --soft: #232323; --accent: #338ced; --surface: #191919; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--surface); color: var(--ink);
+         font: 16px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }
+  h1 { margin: 0 0 4px; font-size: 32px; }
+  .sub { color: var(--ink2); margin: 0 0 24px; }
+  .examples { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  button { font: inherit; border-radius: 8px; cursor: pointer; }
+  .chip { border: 1px solid var(--line); background: var(--soft); color: var(--ink); padding: 6px 14px; }
+  .chip:hover { border-color: var(--accent); }
+  textarea { width: 100%; min-height: 120px; padding: 12px; font: inherit; color: var(--ink);
+             background: var(--surface); border: 1px solid var(--line); border-radius: 8px; resize: vertical; }
+  textarea:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .row { display: flex; align-items: center; gap: 16px; margin: 12px 0; flex-wrap: wrap; }
+  #go { background: var(--accent); color: #fff; border: 0; padding: 10px 20px; font-weight: 600; }
+  #go:disabled { opacity: .5; cursor: default; }
+  #status { color: var(--ink2); font-size: 14px; }
+  details { margin: 8px 0 16px; }
+  summary { cursor: pointer; color: var(--ink2); }
+  label { display: grid; grid-template-columns: 220px 1fr 48px; align-items: center; gap: 12px; margin: 8px 0; font-size: 14px; }
+  output.val { font-variant-numeric: tabular-nums; text-align: right; }
+  #out { white-space: pre-wrap; border: 1px solid var(--line); border-radius: 8px; padding: 16px;
+         min-height: 80px; background: var(--soft); }
+  #out .prompt { color: var(--ink2); }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .foot { color: var(--ink2); font-size: 13px; margin-top: 28px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>SyndraX</h1>
+  <p class="sub">A 126M-parameter language model trained from scratch on 2.5B tokens. It continues the
+    text you write. It is not a chatbot and can state wrong facts.</p>
+
+  <div class="examples" id="examples"></div>
+  <textarea id="prompt" aria-label="Start of the text"></textarea>
+
+  <details>
+    <summary>Settings</summary>
+    <label>Length (new tokens)<input id="len" type="range" min="16" max="256" step="16" value="96"><output class="val" for="len"></output></label>
+    <label>Temperature (0 = most likely word)<input id="temp" type="range" min="0" max="1.5" step="0.1" value="0.7"><output class="val" for="temp"></output></label>
+    <label>Top-p<input id="topp" type="range" min="0.5" max="1" step="0.05" value="0.9"><output class="val" for="topp"></output></label>
+    <label>Repetition penalty<input id="rep" type="range" min="1" max="1.5" step="0.05" value="1.15"><output class="val" for="rep"></output></label>
+  </details>
+
+  <div class="row">
+    <button id="go">Continue the text</button>
+    <span id="status" role="status">The model (152 MB) downloads on first use, then stays cached.</span>
+  </div>
+  <div id="out" aria-live="polite"></div>
+
+  <details>
+    <summary>How good is it?</summary>
+    <p>Zero-shot, full test sets, same settings for both models (lm-evaluation-harness). Accuracy in %.</p>
+    <table>
+      <thead><tr><th>Test</th><th class="n">SyndraX</th><th class="n">GPT-2 (124M)</th></tr></thead>
+      <tbody>
+        <tr><td>ARC-Easy</td><td class="n"><b>42.5</b></td><td class="n">39.5</td></tr>
+        <tr><td>ARC-Challenge</td><td class="n"><b>24.6</b></td><td class="n">22.7</td></tr>
+        <tr><td>OpenBookQA</td><td class="n"><b>29.4</b></td><td class="n">27.2</td></tr>
+        <tr><td>Winogrande</td><td class="n"><b>52.9</b></td><td class="n">51.6</td></tr>
+        <tr><td>HellaSwag</td><td class="n">30.1</td><td class="n"><b>31.1</b></td></tr>
+        <tr><td>PIQA</td><td class="n">61.0</td><td class="n"><b>62.5</b></td></tr>
+        <tr><td>LAMBADA</td><td class="n">30.9</td><td class="n"><b>32.6</b></td></tr>
+        <tr><td><b>Average</b></td><td class="n"><b>38.8</b></td><td class="n">38.2</td></tr>
+      </tbody>
+    </table>
+    <p>Scores are for the full-precision model. This page runs an 8-bit copy to keep the download small;
+      it predicts text slightly less well.</p>
+  </details>
+
+  <p class="foot">Runs entirely in your browser with Transformers.js; nothing you type leaves your device.
+    <a href="https://huggingface.co/sakthivarshans/SyndraX-125M">Model card</a> ·
+    <a href="https://github.com/sakthivarshans/SyndraX">Code</a></p>
+</main>
+<script type="module">
+const EXAMPLES = {
+  Science: "Photosynthesis is the process by which plants",
+  History: "The Industrial Revolution began in Britain because",
+  Story: "The old lighthouse keeper looked out at the storm and",
+  Python: 'def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n',
+};
+const $ = (id) => document.getElementById(id);
+const prompt = $("prompt"), go = $("go"), out = $("out"), status = $("status");
+prompt.value = EXAMPLES.Science;
+for (const [name, text] of Object.entries(EXAMPLES)) {
+  const b = document.createElement("button");
+  b.className = "chip"; b.textContent = name;
+  b.onclick = () => { prompt.value = text; prompt.focus(); };
+  $("examples").append(b);
+}
+for (const input of document.querySelectorAll("input[type=range]")) {
+  const show = () => (input.nextElementSibling.textContent = input.value);
+  input.oninput = show; show();
+}
+
+// ?local=/path/ serves the model from this site instead of the Hub (used for testing).
+const local = new URLSearchParams(location.search).get("local");
+const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+let continuation = null;
+
+worker.onmessage = ({ data }) => {
+  if (data.type === "progress") {
+    const pct = data.total ? Math.round((100 * data.loaded) / data.total) : 0;
+    status.textContent = `Downloading the model… ${pct}% (only the first time)`;
+  } else if (data.type === "ready") {
+    status.textContent = "Writing…";
+  } else if (data.type === "token") {
+    continuation.textContent += data.text;
+  } else if (data.type === "done") {
+    status.textContent = `Done in ${data.seconds.toFixed(1)} s.`;
+    go.disabled = false;
+    document.body.dataset.state = "done";
+  } else if (data.type === "error") {
+    status.textContent = "Something went wrong: " + data.message;
+    go.disabled = false;
+    document.body.dataset.state = "error";
+  }
+};
+
+go.onclick = () => {
+  const text = prompt.value;
+  if (!text.trim()) return;
+  go.disabled = true;
+  document.body.dataset.state = "running";
+  status.textContent = "Loading the model…";
+  out.replaceChildren();
+  const p = document.createElement("span"); p.className = "prompt"; p.textContent = text;
+  continuation = document.createElement("span");
+  out.append(p, continuation);
+  const temp = Number($("temp").value);
+  worker.postMessage({
+    type: "generate", local, prompt: text,
+    options: {
+      max_new_tokens: Number($("len").value),
+      do_sample: temp > 0, temperature: Math.max(temp, 0.01),
+      top_p: Number($("topp").value), repetition_penalty: Number($("rep").value),
+    },
+  });
+};
+if (new URLSearchParams(location.search).has("autorun")) go.click();
+</script>
+</body>
+</html>
