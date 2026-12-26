@@ -7,6 +7,7 @@ Run order (each is its own Kaggle notebook):
   3. 03_pretrain_gpu       GPU T4 x2, ~10 h per commit; re-run to resume from the Hub checkpoint.
   4. 04_export_eval        export the newest checkpoint and run the benchmark.
   5. 05_publish            upload the model and the demo Space (private) to Hugging Face.
+  6. 06_chat_sft_colab     Google Colab (free T4): chat fine-tune so it answers questions briefly.
 """
 import json
 import os
@@ -37,6 +38,16 @@ import torch, subprocess
 print("torch", torch.__version__, "| cuda available:", torch.cuda.is_available())
 if torch.cuda.is_available():
     print(torch.cuda.get_device_name(0), "x", torch.cuda.device_count())
+'''
+
+COLAB_SETUP = '''import os, subprocess, sys
+# The token comes from Colab secrets; nothing is written into this file.
+from google.colab import userdata
+os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+if not os.path.isdir("/content/slm"):
+    subprocess.run(["git", "clone", "--depth", "1", "https://github.com/sakthivarshans/SyndraX.git", "/content/slm"], check=True)
+os.chdir("/content/slm")
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", "."], check=True)
 '''
 
 NOTEBOOKS = {
@@ -105,7 +116,22 @@ NOTEBOOKS = {
         "!python -m slm.cli publish --repo $MODEL_REPO --folder /kaggle/working/runs/export --yes\n"
         "!python -m slm.cli publish --repo $SPACE_REPO --folder space --repo-type space --yes\n",
     ],
+    "06_chat_sft_colab.ipynb": [
+        "# 06 - Chat fine-tune on Google Colab (free T4 GPU), roughly an hour (not yet timed on Colab).\n"
+        "# Runtime -> Change runtime type -> T4 GPU. Add your Hugging Face WRITE token as a Colab\n"
+        "# secret named HF_TOKEN (key icon on the left) and switch on 'Notebook access'.\n"
+        "# Teaches SyndraX to answer a question briefly and then stop. It does not make a 126M\n"
+        "# model reliably correct: check its answers before trusting them.",
+        COLAB_SETUP,
+        HW,
+        "# EDIT ME: where the result is uploaded (a PRIVATE model repo, created if missing).\n"
+        "CHAT_REPO = \"YOUR_HF_USERNAME/SyndraX-125M-Instruct\"\n",
+        "# Train (about 40k question/answer pairs), compare base vs chat on 20 fixed questions,\n"
+        "# and upload the best checkpoint privately. If Colab disconnects, just run it again.\n"
+        "!python -m slm.cli chat-sft --out /content/runs/chat --push-repo $CHAT_REPO\n",
+    ],
 }
+
 
 
 def cell(src, kind="code"):
