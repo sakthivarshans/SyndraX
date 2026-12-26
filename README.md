@@ -9,6 +9,7 @@ everyday narrative text.
 
 - **Try it:** [SyndraX demo on Hugging Face Spaces](https://huggingface.co/spaces/sakthivarshans/SyndraX-demo)
 - **Model:** [sakthivarshans/SyndraX-125M](https://huggingface.co/sakthivarshans/SyndraX-125M), with the full [model card](MODEL_CARD.md)
+- **Chat model:** [sakthivarshans/SyndraX-125M-Instruct](https://huggingface.co/sakthivarshans/SyndraX-125M-Instruct), fine-tuned to answer a question briefly and stop ([card](MODEL_CARD_INSTRUCT.md))
 - **How it was built:** [docs/DESIGN.md](docs/DESIGN.md) and [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)
 
 ```python
@@ -21,10 +22,11 @@ out = model.generate(**inputs, max_new_tokens=60, do_sample=True, temperature=0.
 print(tok.decode(out[0], skip_special_tokens=True))
 ```
 
-It is a base model: it continues text, does not chat, and often states wrong facts.
+The base model continues text. The chat model answers single questions and stops on its own
+(19 of 20 test answers), but both are small and often state wrong facts.
 
 ## Demos
-- **In the browser (Hugging Face Space, free):** [`hf_space/`](hf_space) runs an 8-bit copy of the model on the
+- **In the browser (Hugging Face Space, free):** [`hf_space/`](hf_space) runs an 8-bit copy of the chat model on the
   visitor's device with Transformers.js. How it was built and measured: [docs/WEB_DEMO.md](docs/WEB_DEMO.md).
 - **Streamlit (your machine, or Streamlit Community Cloud):**
   ```bash
