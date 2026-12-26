@@ -1,8 +1,10 @@
 // Runs SyndraX off the main thread so the page stays responsive while it generates.
 import { env, pipeline, TextStreamer } from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2";
 
-const MODEL = "sakthivarshans/SyndraX-125M";
-const DOC_START = "<|eos|>"; // training put <|eos|> between documents
+const MODEL = "sakthivarshans/SyndraX-125M-Instruct";
+// The exact format the chat fine-tune was trained on (slm/chat_sft.py, chat_prompt).
+const chatPrompt = (q) => `<|eos|><|im_start|>user\n${q.trim()}<|im_end|>\n<|im_start|>assistant\n`;
+const STOP_IDS = [3, 1]; // <|im_end|> ends the answer; <|eos|> ends a document
 let generator = null;
 
 async function load(local) {
@@ -31,7 +33,7 @@ self.onmessage = async ({ data }) => {
       callback_function: (text) => self.postMessage({ type: "token", text }),
     });
     const t0 = performance.now();
-    await gen(DOC_START + data.prompt, { ...data.options, streamer });
+    await gen(chatPrompt(data.prompt), { ...data.options, eos_token_id: STOP_IDS, streamer });
     self.postMessage({ type: "done", seconds: (performance.now() - t0) / 1000 });
   } catch (err) {
     self.postMessage({ type: "error", message: String(err && err.message ? err.message : err) });
