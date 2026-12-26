@@ -6,6 +6,7 @@ Run order (each is its own Kaggle notebook):
                            Phase 2 adds 2B tokens (web + public-domain books), benchmark-decontaminated.
   3. 03_pretrain_gpu       GPU T4 x2, ~10 h per commit; re-run to resume from the Hub checkpoint.
   4. 04_export_eval        export the newest checkpoint and run the benchmark.
+  5. 05_publish            upload the model and the demo Space (private) to Hugging Face.
 """
 import json
 import os
@@ -83,6 +84,26 @@ NOTEBOOKS = {
         "%cd /kaggle/working/slm\n"
         "!pip install -q lm-eval\n"
         "!python -m slm.cli benchmark --model-dir /kaggle/working/runs/export --out /kaggle/working/runs/bench\n",
+    ],
+    "05_publish.ipynb": [
+        "# 05 - Publish SyndraX to Hugging Face. Accelerator: None (uses no GPU quota).\n"
+        "# Uploads the model and the demo Space as PRIVATE repos. Making them public is a\n"
+        "# separate step you take yourself in each repo's Settings on huggingface.co.",
+        SETUP,
+        REPOS,
+        "# EDIT ME: the public names for the model and the demo.\n"
+        "MODEL_REPO = \"YOUR_HF_USERNAME/SyndraX-125M\"\n"
+        "SPACE_REPO = \"YOUR_HF_USERNAME/SyndraX-demo\"\n",
+        "# Export the final checkpoint (downloaded from the checkpoint repo) to Hugging Face format.\n"
+        "!python -m slm.cli export --checkpoint /kaggle/working/runs/main/ckpt "
+        "--tokenizer /kaggle/working/data/tokenizer --data-repo {DATA_REPO} --ckpt-repo {CKPT_REPO} "
+        "--out /kaggle/working/runs/export\n"
+        "!cp MODEL_CARD.md /kaggle/working/runs/export/README.md\n"
+        "!cp docs/benchmark_syndrax_vs_gpt2.png /kaggle/working/runs/export/\n"
+        "!ls -lh /kaggle/working/runs/export\n",
+        "# Upload: the model, then the Streamlit demo (a Docker Space).\n"
+        "!python -m slm.cli publish --repo $MODEL_REPO --folder /kaggle/working/runs/export --yes\n"
+        "!python -m slm.cli publish --repo $SPACE_REPO --folder space --repo-type space --yes\n",
     ],
 }
 
