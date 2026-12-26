@@ -292,16 +292,20 @@ def compare_table(rows: dict, ours: str) -> str:
 def cmd_publish(args) -> int:
     """Upload to a PRIVATE repo. Refuses unless the repo is confirmed private."""
     from huggingface_hub import HfApi
-    api = HfApi()
-    api.create_repo(args.repo, private=True, exist_ok=True)
-    info = api.repo_info(args.repo)
+    api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+    extra = {"space_sdk": "docker"} if args.repo_type == "space" else {}
+    api.create_repo(args.repo, repo_type=args.repo_type, private=True, exist_ok=True, **extra)
+    info = api.repo_info(args.repo, repo_type=args.repo_type)
     if not info.private:
         raise SystemExit(f"{args.repo} is PUBLIC; refusing to upload. Make it private first.")
     if not args.yes:
-        print(f"Will upload {args.folder} to PRIVATE repo {args.repo}. Re-run with --yes to confirm.")
+        print(f"Will upload {args.folder} to PRIVATE {args.repo_type} repo {args.repo}. "
+              "Re-run with --yes to confirm.")
         return 3
-    api.upload_folder(repo_id=args.repo, folder_path=args.folder, repo_type="model")
-    print(f"uploaded to private repo {args.repo}. Making it public is a separate manual step.")
+    api.upload_folder(repo_id=args.repo, folder_path=args.folder, repo_type=args.repo_type,
+                      ignore_patterns=["*.pt", "__pycache__/*"])
+    print(f"uploaded to PRIVATE {args.repo_type} repo {args.repo}. "
+          "Making it public is a separate step you take in its Settings on huggingface.co.")
     return 0
 
 
@@ -391,6 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", required=True)
     s.add_argument("--folder", required=True)
     s.add_argument("--yes", action="store_true", help="confirm the upload (you approve it)")
+    s.add_argument("--repo-type", default="model", choices=["model", "space"])
     s.set_defaults(fn=cmd_publish)
     return p
 
