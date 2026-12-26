@@ -91,6 +91,29 @@ def build_hf_model(model: SLM, bos_id: int, eos_id: int):
     return hf
 
 
+def compat_tokenizer_config(out_dir: str, max_len: int = 1024) -> dict:
+    """Rewrite tokenizer_config.json so transformers 4.x, 5.x and Transformers.js all load it.
+
+    transformers 5 writes `tokenizer_class: TokenizersBackend` and `extra_special_tokens` as a
+    list, which 4.x cannot read. The fields below mean the same thing to every version.
+    """
+    path = os.path.join(out_dir, "tokenizer_config.json")
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    extra = cfg.get("additional_special_tokens") or cfg.get("extra_special_tokens") or []
+    if isinstance(extra, dict):
+        extra = list(extra.values())
+    fixed = {"tokenizer_class": "PreTrainedTokenizerFast",
+             "bos_token": cfg.get("bos_token"), "eos_token": cfg.get("eos_token"),
+             "pad_token": cfg.get("pad_token"), "additional_special_tokens": list(extra),
+             "model_max_length": max_len, "clean_up_tokenization_spaces": False}
+    if "chat_template" in cfg:
+        fixed["chat_template"] = cfg["chat_template"]
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(fixed, f, indent=2)
+    return fixed
+
+
 def export_folder(model: SLM, tokenizer_dir: str, out_dir: str,
                   bos_id: int, eos_id: int, eos_token: str = "<|im_end|>") -> str:
     """Write config.json, model.safetensors, tokenizer files, chat template and
@@ -107,6 +130,7 @@ def export_folder(model: SLM, tokenizer_dir: str, out_dir: str,
     tok.bos_token = "<|bos|>"
     tok.pad_token = "<|eos|>"
     tok.save_pretrained(out_dir)
+    compat_tokenizer_config(out_dir)
 
     gc = GenerationConfig(
         bos_token_id=bos_id,
