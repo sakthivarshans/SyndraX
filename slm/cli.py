@@ -6,6 +6,7 @@ Commands
   prepare          stream the pretraining mix (CPU) and write shards + manifest
   train            resumable pretraining; auto-resumes from the newest checkpoint
   sft              decision-agent fine-tune on the function-calling mix
+  chat-sft         chat fine-tune: answer a question briefly, then stop (smol-smoltalk)
   export           write a Hugging Face folder and verify it loads and generates
   benchmark        lm-evaluation-harness on an exported folder (+ baselines) and report
   publish          push the export to a PRIVATE Hub repo (never public without your approval)
@@ -222,6 +223,41 @@ def cmd_sft(args) -> int:
     return 1
 
 
+def cmd_chat_sft(args) -> int:
+    """Fine-tune the published base model to answer questions; optionally push it PRIVATELY."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from .chat_sft import sample_answers, train_chat
+
+    os.makedirs(args.out, exist_ok=True)
+    r = train_chat(args.base, args.out, n_train=args.examples, n_val=args.val_examples,
+                   epochs=args.epochs, lr=args.lr, micro_tokens=args.micro_tokens,
+                   step_tokens=args.step_tokens, eval_every=args.eval_every,
+                   max_steps=args.max_steps, max_answer=args.max_answer)
+    print(_json({k: v for k, v in r.items() if k != "history"}))
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    samples = {}
+    for name, path in (("base", args.base), ("chat", args.out)):
+        m = AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32).to(dev).eval()
+        samples[name] = sample_answers(m, AutoTokenizer.from_pretrained(path))
+        print(f"[chat] {name}: stopped {samples[name]['stopped_share']:.0%}, "
+              f"median {samples[name]['median_tokens']} tokens")
+        del m
+    with open(os.path.join(args.out, "samples.json"), "w", encoding="utf-8") as f:
+        json.dump(samples, f, indent=1, ensure_ascii=False)
+    for row in samples["chat"]["answers"][:5]:
+        print(f"\nQ: {row['question']}\nA: {row['answer']}")
+    if args.push_repo:
+        from huggingface_hub import HfApi
+        api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+        api.create_repo(args.push_repo, private=True, exist_ok=True)
+        if not api.repo_info(args.push_repo).private:
+            raise SystemExit(f"{args.push_repo} is PUBLIC; refusing to upload.")
+        api.upload_folder(repo_id=args.push_repo, folder_path=args.out)
+        print(f"uploaded to PRIVATE model repo {args.push_repo}")
+    return 0
+
+
 def cmd_benchmark(args) -> int:
     import shutil
     import subprocess
@@ -389,6 +425,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("sft", help="decision-agent SFT")
     s.set_defaults(fn=cmd_sft)
+
+    s = sub.add_parser("chat-sft", help="chat fine-tune: short answers that stop")
+    s.add_argument("--base", default="sakthivarshans/SyndraX-125M")
+    s.add_argument("--out", default=os.path.join("runs", "chat"))
+    s.add_argument("--examples", type=int, default=40000)
+    s.add_argument("--val-examples", type=int, default=500)
+    s.add_argument("--epochs", type=int, default=1)
+    s.add_argument("--lr", type=float, default=2e-4)
+    s.add_argument("--micro-tokens", type=int, default=4096, help="padded tokens per micro-batch")
+    s.add_argument("--step-tokens", type=int, default=32768, help="tokens per optimizer step")
+    s.add_argument("--eval-every", type=int, default=50)
+    s.add_argument("--max-steps", type=int, default=None)
+    s.add_argument("--max-answer", type=int, default=320, help="drop longer answers")
+    s.add_argument("--push-repo", default=None, help="upload the result to this PRIVATE repo")
+    s.set_defaults(fn=cmd_chat_sft)
 
     s = sub.add_parser("benchmark", help="lm-eval on the export and baselines")
     s.add_argument("--model-dir", default=os.path.join("runs", "export"))
