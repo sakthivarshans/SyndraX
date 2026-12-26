@@ -78,8 +78,17 @@ Examples of right and wrong answers, from the 8-bit copy:
 - *How many days are in a leap year?* → "365" (wrong)
 - *What is the boiling point of water in Celsius?* → "approximately 212.4 degrees Fahrenheit" (wrong)
 
-The benchmark scores on the [base model card](https://huggingface.co/sakthivarshans/SyndraX-125M)
-are for the base model; this model has not been benchmarked.
+## Benchmarks
+
+![SyndraX Chat vs SyndraX vs GPT-2](benchmark_chat_vs_base_vs_gpt2.png)
+
+Same 7 zero-shot tests as the base model, all three models in one run (lm-evaluation-harness,
+full test sets, fp16 on a Colab T4). Average: **37.8** for this model, 38.7 for the base model,
+38.2 for GPT-2. Chat fine-tuning cost about 1 point on average, most of it on LAMBADA
+(predicting the last word of a story: 30.9 → 26.7), which makes sense for a model now trained to
+answer questions rather than continue stories. It gained slightly on ARC (school science). These
+tests score the model's choice between fixed options; they do not measure how well it answers
+questions.
 
 ## Limitations
 
