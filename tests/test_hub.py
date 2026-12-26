@@ -190,3 +190,62 @@ def test_publish_refuses_public_repo_and_needs_yes(monkeypatch, tmp_path):
     api = PublishApi()
     assert _publish(monkeypatch, api, "--repo", "me/m", "--folder", str(tmp_path)) == 3
     assert api.uploaded == []
+
+
+def test_compat_tokenizer_config_reads_in_old_and_new_formats(tmp_path):
+    import json
+    from slm.export import compat_tokenizer_config
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "backend": "tokenizers", "tokenizer_class": "TokenizersBackend", "bos_token": "<|bos|>",
+        "eos_token": "<|im_end|>", "pad_token": "<|eos|>", "extra_special_tokens": ["<|im_start|>", "<|im_end|>"],
+        "model_max_length": 10 ** 30}))
+    fixed = compat_tokenizer_config(str(tmp_path))
+    assert fixed["tokenizer_class"] == "PreTrainedTokenizerFast"
+    assert fixed["additional_special_tokens"] == ["<|im_start|>", "<|im_end|>"]
+    assert fixed["model_max_length"] == 1024 and "backend" not in fixed
+    assert json.loads((tmp_path / "tokenizer_config.json").read_text()) == fixed
+
+
+class WebApi:
+    def __init__(self, private=False, cfg_dir=None):
+        self.private, self.cfg_dir, self.commits, self.created, self.folders = private, cfg_dir, [], [], []
+
+    def repo_info(self, repo, **k):
+        return FakeInfo(self.private)
+
+    def hf_hub_download(self, repo, filename, local_dir):
+        import json, os
+        p = os.path.join(local_dir, filename)
+        with open(p, "w") as f:
+            json.dump({"tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>",
+                       "extra_special_tokens": ["<|im_end|>"]}, f)
+        return p
+
+    def create_commit(self, repo, operations, **k):
+        import json
+        self.commits.append({op.path_in_repo: op for op in operations})
+        self.cfg = json.load(open(operations[1].path_or_fileobj))
+
+    def create_repo(self, repo, **k):
+        self.created.append((repo, k))
+
+    def upload_folder(self, **k):
+        self.folders.append(k)
+
+
+def test_publish_web_adds_onnx_and_static_space(tmp_path):
+    from slm.webdemo import publish_web_demo
+    onnx = tmp_path / "model_quantized.onnx"
+    onnx.write_bytes(b"x")
+    api = WebApi()
+    out = publish_web_demo("me/m", "me/demo", str(onnx), str(tmp_path), api=api, log=lambda *a: None)
+    assert set(api.commits[0]) == {"onnx/model_quantized.onnx", "tokenizer_config.json"}
+    assert api.cfg["tokenizer_class"] == "PreTrainedTokenizerFast"
+    assert api.created[0][1]["space_sdk"] == "static" and api.folders[0]["repo_type"] == "space"
+    assert out["space"] == "https://huggingface.co/spaces/me/demo"
+
+
+def test_publish_web_refuses_a_private_model(tmp_path):
+    from slm.webdemo import publish_web_demo
+    with pytest.raises(SystemExit, match="needs a public model"):
+        publish_web_demo("me/m", "me/demo", "x.onnx", str(tmp_path), api=WebApi(private=True))
