@@ -43,13 +43,14 @@ Create four Kaggle notebooks, one per file in `notebooks/`. Attach the secrets `
 | 3 | `03_pretrain_gpu` | GPU T4 x2 | Trains the 125M model with both GPUs. Pulls the newest checkpoint from the Hub first, so it resumes. Stops at the time budget | yes, once per weekly quota window |
 | 4 | `04_export_eval` | None | Exports the newest checkpoint to Hugging Face format and runs lm-eval against GPT-2 | after training |
 | 5 | `05_publish` | None | Uploads the model and the demo Space to your Hugging Face account, both **private** | once |
+| 6 | `06_chat_sft_colab` | Colab T4 | Chat fine-tune: teaches SyndraX to answer a question briefly and stop, uploaded **private** | once |
 
 In notebooks 2–4, edit the `DATA_REPO` and `CKPT_REPO` lines in the second cell to your own Hugging Face username. The repos are created private on first use, and the code refuses to upload into a public repo.
 
 ## Local commands
 ```bash
 pip install -e ".[dev]"
-CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (79 tests)
+CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (87 tests)
 python -m slm.cli smoke --out runs/smoke             # end to end on a tiny config
 ```
 
