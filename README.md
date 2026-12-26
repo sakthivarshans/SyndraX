@@ -1,6 +1,33 @@
-# slm: a small decoder-only LM, from scratch, for Kaggle T4 x2
+# SyndraX: a small language model trained from scratch
 
-Status: **the pipeline is built and tested locally, but no model has been trained on Kaggle yet.** See [docs/DESIGN.md](docs/DESIGN.md) for what is verified and what is not.
+SyndraX-125M is a 126M-parameter decoder-only language model, trained from scratch on 2.49B tokens
+with two free Kaggle T4 GPUs. On seven standard zero-shot benchmarks it scores about the same as
+GPT-2 (124M): 38.8 vs 38.2 on average, ahead on science and knowledge questions, behind on
+everyday narrative text.
+
+![SyndraX vs GPT-2 benchmark table](docs/benchmark_syndrax_vs_gpt2.png)
+
+- **Try it:** [SyndraX demo on Hugging Face Spaces](https://huggingface.co/spaces/sakthivarshans/SyndraX-demo)
+- **Model:** [sakthivarshans/SyndraX-125M](https://huggingface.co/sakthivarshans/SyndraX-125M), with the full [model card](MODEL_CARD.md)
+- **How it was built:** [docs/DESIGN.md](docs/DESIGN.md) and [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+tok = AutoTokenizer.from_pretrained("sakthivarshans/SyndraX-125M")
+model = AutoModelForCausalLM.from_pretrained("sakthivarshans/SyndraX-125M")
+inputs = tok("<|eos|>The water cycle begins when", return_tensors="pt", add_special_tokens=False)
+out = model.generate(**inputs, max_new_tokens=60, do_sample=True, temperature=0.7, top_p=0.9,
+                     repetition_penalty=1.15, pad_token_id=tok.pad_token_id)
+print(tok.decode(out[0], skip_special_tokens=True))
+```
+
+It is a base model: it continues text, does not chat, and often states wrong facts.
+
+## Run the demo locally
+```bash
+pip install -r space/requirements.txt
+streamlit run space/app.py      # SYNDRAX_MODEL=<folder or Hub id> to use another copy
+```
 
 ## Run order on Kaggle
 
@@ -10,15 +37,16 @@ Create four Kaggle notebooks, one per file in `notebooks/`. Attach the secrets `
 |---|---|---|---|---|
 | 1 | `01_smoke_cpu` | None | Tiny end-to-end check, about 2 min | once |
 | 2 | `02_prepare_data` | None | Streams the mix, trains the tokenizer, writes shards, pushes them to your private data repo | yes, until the token target is reached |
-| 3 | `03_pretrain_gpu` | GPU T4 x2 | Trains the 125M model with both GPUs. Pulls the newest checkpoint from the Hub first, so it resumes. Stops at 11.25 h | yes, once per weekly quota window |
-| 4 | `04_export_eval` | None | Exports the newest checkpoint to Hugging Face format and runs lm-eval | after training |
+| 3 | `03_pretrain_gpu` | GPU T4 x2 | Trains the 125M model with both GPUs. Pulls the newest checkpoint from the Hub first, so it resumes. Stops at the time budget | yes, once per weekly quota window |
+| 4 | `04_export_eval` | None | Exports the newest checkpoint to Hugging Face format and runs lm-eval against GPT-2 | after training |
+| 5 | `05_publish` | None | Uploads the model and the demo Space to your Hugging Face account, both **private** | once |
 
 In notebooks 2–4, edit the `DATA_REPO` and `CKPT_REPO` lines in the second cell to your own Hugging Face username. The repos are created private on first use, and the code refuses to upload into a public repo.
 
 ## Local commands
 ```bash
 pip install -e ".[dev]"
-CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (74 tests)
+CUDA_VISIBLE_DEVICES="" pytest                       # CPU test suite (76 tests)
 python -m slm.cli smoke --out runs/smoke             # end to end on a tiny config
 ```
 
@@ -26,10 +54,10 @@ python -m slm.cli smoke --out runs/smoke             # end to end on a tiny conf
 | Command | Status |
 |---|---|
 | `smoke` | works (tested on CPU and on an RTX 3050) |
-| `prepare` | batched, prints progress, pushes shards to the Hub. Hub path tested with a fake API only |
-| `train` | resumes from local or Hub checkpoints. Hub path tested with a fake API only |
+| `prepare` | batched, prints progress, pushes shards to the Hub; `--mix phase2 --decontaminate` adds books and filters benchmark overlap |
+| `train` | resumes from local or Hub checkpoints; `--schedule-start` continues a finished run |
 | `plan` | works, but the GPU measurement has not been run |
 | `export` | works, and can pull the checkpoint and tokenizer from the Hub |
-| `benchmark` | wrapper around lm-eval, not run |
+| `benchmark` | runs lm-eval on the export and GPT-2 and prints a comparison table (run on Kaggle CPU) |
 | `sft` | **not implemented** (exits with an error) |
-| `publish` | private only, needs `--yes` |
+| `publish` | private only, needs `--yes`; `--repo-type space` for the demo |
