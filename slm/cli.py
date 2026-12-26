@@ -309,6 +309,16 @@ def cmd_publish(args) -> int:
     return 0
 
 
+def cmd_publish_web(args) -> int:
+    from .webdemo import publish_web_demo
+    if not args.yes:
+        print(f"Will add {args.onnx} to {args.model_repo} and publish {args.space_dir} as the "
+              f"PUBLIC static Space {args.space_repo}. Re-run with --yes to confirm.")
+        return 3
+    print(_json(publish_web_demo(args.model_repo, args.space_repo, args.onnx, args.space_dir)))
+    return 0
+
+
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="slm")
@@ -397,6 +407,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--yes", action="store_true", help="confirm the upload (you approve it)")
     s.add_argument("--repo-type", default="model", choices=["model", "space"])
     s.set_defaults(fn=cmd_publish)
+
+    s = sub.add_parser("publish-web", help="publish the in-browser demo (static Space, free)")
+    s.add_argument("--model-repo", required=True, help="the PUBLIC model repo")
+    s.add_argument("--space-repo", required=True)
+    s.add_argument("--onnx", required=True, help="8-bit model_quantized.onnx (see docs/WEB_DEMO.md)")
+    s.add_argument("--space-dir", default="hf_space")
+    s.add_argument("--yes", action="store_true", help="confirm (the Space is public)")
+    s.set_defaults(fn=cmd_publish_web)
     return p
 
 
