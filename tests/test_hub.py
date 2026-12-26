@@ -151,3 +151,42 @@ def test_nothing_to_free_makes_no_delete_call(monkeypatch):
                      lfs=[_LfsFile("ckpt/ckpt_00000300.pt", "c", 1)])
     monkeypatch.setattr(hub, "_api", lambda: api)
     assert hub.free_deleted_checkpoints("me/x") == 0 and api.purged == []
+
+
+class PublishApi:
+    def __init__(self, private=True):
+        self.private, self.created, self.uploaded = private, [], []
+
+    def create_repo(self, repo, **k):
+        self.created.append((repo, k))
+
+    def repo_info(self, repo, **k):
+        return FakeInfo(self.private)
+
+    def upload_folder(self, **k):
+        self.uploaded.append(k)
+
+
+def _publish(monkeypatch, api, *argv):
+    import huggingface_hub
+    from slm import cli
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **k: api)
+    return cli.main(["publish", *argv])
+
+
+def test_publish_space_is_private_docker_and_skips_checkpoints(monkeypatch, tmp_path):
+    api = PublishApi()
+    assert _publish(monkeypatch, api, "--repo", "me/demo", "--folder", str(tmp_path),
+                    "--repo-type", "space", "--yes") == 0
+    repo, kw = api.created[0]
+    assert repo == "me/demo" and kw["private"] is True and kw["space_sdk"] == "docker"
+    up = api.uploaded[0]
+    assert up["repo_type"] == "space" and "*.pt" in up["ignore_patterns"]
+
+
+def test_publish_refuses_public_repo_and_needs_yes(monkeypatch, tmp_path):
+    with pytest.raises(SystemExit, match="PUBLIC"):
+        _publish(monkeypatch, PublishApi(private=False), "--repo", "me/m", "--folder", str(tmp_path), "--yes")
+    api = PublishApi()
+    assert _publish(monkeypatch, api, "--repo", "me/m", "--folder", str(tmp_path)) == 3
+    assert api.uploaded == []
