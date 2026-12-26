@@ -129,6 +129,11 @@ NOTEBOOKS = {
         "# Train (about 40k question/answer pairs), compare base vs chat on 20 fixed questions,\n"
         "# and upload the best checkpoint privately. If Colab disconnects, just run it again.\n"
         "!python -m slm.cli chat-sft --out /content/runs/chat --push-repo $CHAT_REPO\n",
+        "# Optional (time not measured on Colab): the same 7 benchmarks as before, chat model vs base model vs GPT-2.\n"
+        "# These score knowledge and common sense, not how well it answers questions.\n"
+        "!pip install -q \"lm-eval>=0.4.5\"\n"
+        "!python -m slm.cli benchmark --model-dir $CHAT_REPO "
+        "--baselines sakthivarshans/SyndraX-125M openai-community/gpt2 --out /content/runs/bench\n",
     ],
 }
 
