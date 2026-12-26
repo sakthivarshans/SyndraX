@@ -44,29 +44,30 @@
 <body>
 <main>
   <h1>SyndraX</h1>
-  <p class="sub">A 126M-parameter language model trained from scratch on 2.5B tokens. It continues the
-    text you write. It is not a chatbot and can state wrong facts.</p>
+  <p class="sub">A 126M-parameter language model trained from scratch on 2.5B tokens, then fine-tuned to
+    answer questions briefly. It is very small: its answers are often wrong, so check anything that matters.</p>
 
   <div class="examples" id="examples"></div>
-  <textarea id="prompt" aria-label="Start of the text"></textarea>
+  <textarea id="prompt" aria-label="Your question"></textarea>
 
   <details>
     <summary>Settings</summary>
-    <label>Length (new tokens)<input id="len" type="range" min="16" max="256" step="16" value="96"><output class="val" for="len"></output></label>
-    <label>Temperature (0 = most likely word)<input id="temp" type="range" min="0" max="1.5" step="0.1" value="0.7"><output class="val" for="temp"></output></label>
+    <label>Length (new tokens)<input id="len" type="range" min="16" max="256" step="16" value="224"><output class="val" for="len"></output></label>
+    <label>Temperature (0 = most likely word)<input id="temp" type="range" min="0" max="1.5" step="0.1" value="0"><output class="val" for="temp"></output></label>
     <label>Top-p<input id="topp" type="range" min="0.5" max="1" step="0.05" value="0.9"><output class="val" for="topp"></output></label>
-    <label>Repetition penalty<input id="rep" type="range" min="1" max="1.5" step="0.05" value="1.15"><output class="val" for="rep"></output></label>
+    <label>Repetition penalty<input id="rep" type="range" min="1" max="1.5" step="0.05" value="1.1"><output class="val" for="rep"></output></label>
   </details>
 
   <div class="row">
-    <button id="go">Continue the text</button>
+    <button id="go">Ask</button>
     <span id="status" role="status">The model (152 MB) downloads on first use, then stays cached.</span>
   </div>
   <div id="out" aria-live="polite"></div>
 
   <details>
     <summary>How good is it?</summary>
-    <p>Zero-shot, full test sets, same settings for both models (lm-evaluation-harness). Accuracy in %.</p>
+    <p>Zero-shot, full test sets, same settings for both models (lm-evaluation-harness). Accuracy in %.
+      These scores are for the base model, before it was fine-tuned to answer questions.</p>
     <table>
       <thead><tr><th>Test</th><th class="n">SyndraX</th><th class="n">GPT-2 (124M)</th></tr></thead>
       <tbody>
@@ -85,15 +86,16 @@
   </details>
 
   <p class="foot">Runs entirely in your browser with Transformers.js; nothing you type leaves your device.
-    <a href="https://huggingface.co/sakthivarshans/SyndraX-125M">Model card</a> ·
+    <a href="https://huggingface.co/sakthivarshans/SyndraX-125M-Instruct">Chat model</a> ·
+    <a href="https://huggingface.co/sakthivarshans/SyndraX-125M">Base model</a> ·
     <a href="https://github.com/sakthivarshans/SyndraX">Code</a></p>
 </main>
 <script type="module">
 const EXAMPLES = {
-  Science: "Photosynthesis is the process by which plants",
-  History: "The Industrial Revolution began in Britain because",
-  Story: "The old lighthouse keeper looked out at the storm and",
-  Python: 'def fibonacci(n):\n    """Return the n-th Fibonacci number."""\n',
+  Science: "What is photosynthesis?",
+  Python: "Write a Python function that reverses a string.",
+  Tips: "Give me three tips to sleep better.",
+  Geography: "What is the capital of France?",
 };
 const $ = (id) => document.getElementById(id);
 const prompt = $("prompt"), go = $("go"), out = $("out"), status = $("status");
@@ -140,9 +142,8 @@ go.onclick = () => {
   document.body.dataset.state = "running";
   status.textContent = "Loading the model…";
   out.replaceChildren();
-  const p = document.createElement("span"); p.className = "prompt"; p.textContent = text;
   continuation = document.createElement("span");
-  out.append(p, continuation);
+  out.append(continuation);
   const temp = Number($("temp").value);
   worker.postMessage({
     type: "generate", local, prompt: text,
